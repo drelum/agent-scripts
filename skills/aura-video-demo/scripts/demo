@@ -1,0 +1,1667 @@
+#!/usr/bin/env python3
+"""demo — vídeos de demonstração do Aura, da tela ao MP4 conferido.
+
+Uma pasta por vídeo, com `demo.yaml` (aplicação, tomadas e câmera) e `neon/` (briefs e roteiros).
+Etapas (ver SKILL.md):
+  novo <dir>                 cria demo.yaml e neon/brief.txt a partir dos modelos
+  abrir <dir> [--marca M]    Chrome do WSL visível, 1440×900 a 2×, login por token na loja, máscara e guarda
+  shot <dir> <nome> [rota]   screenshot mascarado em capturas/<nome>.png (aceita --marca M)
+  capturar <dir> [tomada…]   grava as tomadas (um batch por tomada, cursor nativo; aceita --marca M)
+  tiras <dir> [tomada…]      gera tiras 1 fps com timestamps (capturas/<tomada>-tiras.jpg) para ajustar `cortes`
+  neon <dir> [ajuste.txt]    pede o roteiro ao Neon (v1 do brief; depois anterior + medição + ajuste)
+  voz <dir> [--marca M]      locução Betina (ElevenLabs) por trecho com cache por conteúdo + auditoria acústica
+  checar-audio <dir>         auditoria determinística dos WAVs (LUFS, margens, picos, cache, marca, siglas)
+  f08 <dir> [--marca M]      Avatar 6 Turbo por trecho F08 com cache (reaproveita trechos sem marca)
+  montar <dir> [--marca M]   aitrus: vinheta+F08+telas+fecho; otimiza: direto (aceita --rascunho e `gerador:`)
+  avaliar <dir> [--rascunho] auditoria determinística de áudio (LUFS/margens/cache/marca) + diretor multimodal (agy gemini-4-argon-medium)
+  conferir <dir> [--marca M] transcrição × roteiro, loudness, duração, guarda de marca e folha de contato
+  compilar <serie-dir>       compila série (serie.yaml) em MP4 único HD+Web com capítulos e player HTML5 (--marca aitrus|otimiza|todas)
+  referencia <dir> <vídeo>   vídeo do Andre (tela + fala) como guia: fala com tempos e folha de quadros
+  envelopar <in.mp4> <out>   anexa vinheta noite (2 s) + fecho noite (3 s) + logo sonoro + trilha em qualquer MP4
+  vinhetas                   regera assets/vinheta-abertura.mp4 e assets/fecho.mp4 direto do manual de marca
+  fechar <dir> [--marca M]   fecha a sessão do navegador
+
+Marcas suportadas (--marca): `aitrus` (padrão) e `otimiza` (masculino: no/do/pelo Otimiza; sem vinheta, sem fecho, sem logo Aitrus).
+"""
+import base64
+import difflib
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unicodedata
+import urllib.error
+import urllib.request
+import wave
+
+import yaml
+
+SKILL = Path(__file__).resolve().parent.parent
+SCRIPTS, ASSETS = SKILL / "scripts", SKILL / "assets"
+HOME = Path.home()
+MARCA = Path(os.environ.get("DEMO_MARCA", HOME / "Projects/context/aitrus/marca"))
+SOM = Path(os.environ.get("DEMO_SOM", ASSETS / "som"))
+TOKEN_SH = Path(os.environ.get("DEMO_TOKEN_SH", HOME / "Projects/beta/scripts/beta-api-token.sh"))
+INFISICAL_DIR = Path(os.environ.get("DEMO_INFISICAL_DIR", HOME / "Projects/painel"))
+W, H, FPS, VINHETA, FECHO = 1440, 900, 30, 2.0, 3.0
+MARCAS = {
+    "aitrus": {
+        "nome": "Aitrus",
+        "marca": "Aitrus",
+        "marca_lower": "aitrus",
+        "na_marca": "na Aitrus",
+        "da_marca": "da Aitrus",
+        "pela_marca": "pela Aitrus",
+        "a_marca": "a Aitrus",
+        "para_marca": "para a Aitrus",
+        "vinheta": True,
+        "fecho": True,
+        "logo_cartela": True,
+        "logo_sonoro": True,
+        "selo_padrao": "Novidade na aitrus",
+        "host_prefix": "ui.",
+    },
+    "otimiza": {
+        "nome": "Otimiza",
+        "marca": "Otimiza",
+        "marca_lower": "Otimiza",
+        "na_marca": "no Otimiza",
+        "da_marca": "do Otimiza",
+        "pela_marca": "pelo Otimiza",
+        "a_marca": "o Otimiza",
+        "para_marca": "para o Otimiza",
+        "vinheta": False,
+        "fecho": False,
+        "logo_cartela": False,
+        "logo_sonoro": False,
+        "selo_padrao": "Novidade no Otimiza",
+        "host_prefix": "otimiza.",
+    },
+}
+
+
+def resolver_marca(texto, marca="aitrus"):
+    """Substitui placeholders ({{marca}}, {{na_marca}}, {{da_marca}}, {{pela_marca}}…) pela marca escolhida.
+    Em `otimiza`, também adapta menções literais à Aitrus para o masculino (no/do/pelo Otimiza)."""
+    if not texto:
+        return texto
+    m = MARCAS[marca]
+    out = str(texto)
+    for k in ("marca", "marca_lower", "na_marca", "da_marca", "pela_marca", "a_marca", "para_marca"):
+        out = out.replace("{{" + k + "}}", m[k])
+    if marca == "otimiza":
+        for padrao, rep in (
+            (r"\bna\s+aitrus\b", "no Otimiza"),
+            (r"\bda\s+aitrus\b", "do Otimiza"),
+            (r"\bpela\s+aitrus\b", "pelo Otimiza"),
+            (r"\bpara\s+a\s+aitrus\b", "para o Otimiza"),
+            (r"\bpra\s+a?\s*aitrus\b", "pro Otimiza"),
+            (r"\bà\s+aitrus\b", "ao Otimiza"),
+            (r"\ba\s+aitrus\b", "o Otimiza"),
+            (r"\baitrus\b", "Otimiza"),
+        ):
+            out = re.sub(padrao, rep, out, flags=re.I)
+    return out
+VOZ = "RqO9a86p7KIlAA8RMw0I"  # Betina (ElevenLabs, Eleven v4), escolhida pelo Andre em 23/11/2026
+F08_PROMPT = (
+    "Stay in the same fixed, eye-level medium shot as the reference. She is a confident, mature Brazilian "
+    "pharmacy buyer talking to a familiar colleague near the camera. Conversational gaze, natural blinks, "
+    "relaxed shoulders, a brief eyebrow lift on the opening question and a small warm smile on the last "
+    "sentence. Hands resting naturally. Preserve face, braid over her left shoulder, gold hoop earrings, "
+    "deep blue blouse (#1f4677), pharmacy background and framing. One continuous shot, no camera movement, "
+    "no text. Use the supplied speech for accurate Brazilian Portuguese lip sync.")
+# POSTs que só leem (a guarda deixa passar). Conferir no controller antes de acrescentar.
+LEITURAS = [r"/query$", r"/quote(/v2)?$", r"/quote/distributors(/canonical)?$", r"/distributor-health$",
+            r"/sync-health/query$"]
+GUIAS = ("Agora não", "Mais tarde", "Fechar guia", "Entendi")
+PERFIL_BASE = HOME / ".agent-browser/profiles/aura-demo"  # lembra guias já fechados; semente dos perfis por sessão
+TOKEN_NA_URL = re.compile(r"token=[^&\s\"']+")
+
+
+def sem_token(texto):
+    """Esconde o token de login de qualquer texto que vá para a saída (URL do /login?token=…)."""
+    return TOKEN_NA_URL.sub("token=…", str(texto))
+
+
+def perfil(p):
+    """Um perfil do Chrome por sessão: o Chrome trava o perfil por processo, e uma sessão aberta em outro vídeo não
+    pode impedir esta de abrir. O primeiro uso copia o perfil base (guias já fechados), sem as travas do Chrome."""
+    destino = PERFIL_BASE.parent / f"aura-demo-{p.sessao}"
+    if not destino.exists() and PERFIL_BASE.exists():
+        shutil.copytree(PERFIL_BASE, destino, symlinks=True,
+                        ignore=shutil.ignore_patterns("Singleton*", "lockfile", "Crashpad", "*Cache*"))
+    destino.mkdir(parents=True, exist_ok=True)
+    return destino
+
+
+class Falha(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- projeto
+
+class Projeto:
+    def __init__(self, pasta, marca=None):
+        self.dir = Path(pasta).resolve()
+        arq = self.dir / "demo.yaml"
+        if not arq.exists():
+            raise Falha(f"{arq} não existe (crie com: demo novo {pasta})")
+        self.cfg = yaml.safe_load(arq.read_text()) or {}
+        self.app = self.cfg.get("app", {})
+        self.marca = (marca or self.cfg.get("marca") or "aitrus").lower()
+        if self.marca not in MARCAS:
+            raise Falha(f"marca desconhecida: {self.marca} (use: {', '.join(MARCAS)})")
+        self.marca_cfg = MARCAS[self.marca]
+        base_sessao = self.cfg.get("sessao") or "demo-" + re.sub(r"[^a-z0-9-]", "-", self.dir.name.lower())[:40]
+        self.sessao = base_sessao if self.marca == "aitrus" else f"{base_sessao}-{self.marca}"
+        self.cap_base = self.dir / "capturas"
+        self.cap = self.cap_base if self.marca == "aitrus" else self.cap_base / self.marca
+        self.ins, self.out, self.tmp = (self.dir / d for d in ("insumos", "saidas", ".demo"))
+        for d in (self.cap_base, self.cap, self.ins, self.ins / "voz", self.out, self.tmp):
+            d.mkdir(parents=True, exist_ok=True)
+
+    def ui_url(self):
+        ui = self.app["ui"].rstrip("/")
+        if self.marca == "otimiza":
+            return (self.app.get("ui_otimiza") or ui.replace("://ui.", "://otimiza.", 1)).rstrip("/")
+        return ui
+
+    def loja(self):
+        if self.marca == "otimiza" and self.app.get("loja_otimiza"):
+            return str(self.app["loja_otimiza"])
+        return str(self.app["loja"])
+
+    def captura_arq(self, nome, ext=".mp4"):
+        p_marca = self.cap / f"{nome}{ext}"
+        if p_marca.exists():
+            return p_marca
+        return self.cap_base / f"{nome}{ext}"
+
+    def roteiro(self):
+        arq = self.dir / "neon" / "roteiro.json"
+        if not arq.exists():
+            raise Falha("neon/roteiro.json não existe: rode `demo neon` primeiro")
+        return json.loads(arq.read_text())
+
+    def trechos(self, tipo=None):
+        res = []
+        for t in self.roteiro()["trechos"]:
+            if tipo is None or t["tipo"] == tipo:
+                res.append({**t, "fala": resolver_marca(t["fala"], self.marca)})
+        return res
+
+    def wav_trecho(self, t):
+        chave = f"{VOZ}|{texto_tts(t['fala'])}"
+        legado_wav, legado_txt = self.ins / f"{t['id']}.wav", self.ins / f"{t['id']}.txt"
+        if legado_wav.exists() and legado_txt.exists() and legado_txt.read_text() == chave:
+            return legado_wav
+        h = hashlib.sha256(chave.encode()).hexdigest()[:10]
+        return self.ins / "voz" / f"{t['id']}-{h}.wav"
+
+    def duracoes_path(self):
+        return self.ins / ("duracoes.json" if self.marca == "aitrus" else f"duracoes-{self.marca}.json")
+
+    def transcricao_path(self):
+        return self.ins / ("transcricao.json" if self.marca == "aitrus" else f"transcricao-{self.marca}.json")
+
+    def saida_mp4(self):
+        base = self.cfg.get("saida", self.dir.name)
+        return self.out / (f"{base}.mp4" if self.marca == "aitrus" else f"{base}-{self.marca}.mp4")
+
+    def folha_jpg(self):
+        return self.out / ("folha.jpg" if self.marca == "aitrus" else f"folha-{self.marca}.jpg")
+
+
+def run(*args, input=None, check=True, capture=True, env=None):
+    out = subprocess.run([str(a) for a in args], input=input, capture_output=capture, env=env,
+                         text=isinstance(input, str) or input is None)
+    if check and out.returncode:
+        raise Falha(f"{Path(str(args[0])).name} {' '.join(map(str, args[1:3]))} → {(out.stderr or out.stdout or '')[-600:]}")
+    return out
+
+
+def ff(*args, input=None):
+    subprocess.run(["ffmpeg", "-hide_banner", "-v", "error", "-xerror", "-y", *map(str, args)], input=input, check=True)
+
+
+def probe(path):
+    return float(run("ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path).stdout)
+
+
+# ---------------------------------------------------------------- navegador
+
+class Nav:
+    def __init__(self, p):
+        self.p = p
+
+    def __call__(self, *args, check=True, globais=()):
+        out = run("agent-browser", "--session", self.p.sessao, *globais, *args, check=False)
+        if check and out.returncode:
+            raise Falha(sem_token(f"agent-browser {' '.join(map(str, args[:2]))} → {(out.stdout + out.stderr)[-500:]}"))
+        return out.stdout.strip()
+
+    def js(self, expr):
+        out = run("agent-browser", "--session", self.p.sessao, "--json", "eval", expr, check=False)
+        try:
+            res = json.loads(out.stdout)
+        except ValueError:
+            raise Falha(f"eval sem JSON: {(out.stdout + out.stderr)[-300:]}")
+        if not res.get("success"):
+            raise Falha(f"eval: {res.get('error')}")
+        return res["data"]["result"] if "data" in res else res.get("result", {}).get("result")
+
+    def batch(self, comandos):
+        out = run("agent-browser", "--session", self.p.sessao, "batch", "--json", input=json.dumps(comandos), check=False)
+        try:
+            return json.loads(out.stdout)
+        except ValueError:
+            raise Falha(f"batch sem JSON: {(out.stdout + out.stderr)[-500:]}")
+
+
+ALVO = re.compile(r"^@(?!e\d+$)([\w-]+)$")
+
+
+def alvo(tok):
+    m = ALVO.match(tok)
+    return f'[data-demo="{m.group(1)}"]' if m else tok
+
+
+def js_str(*xs):
+    return ",".join(json.dumps(x, ensure_ascii=False) for x in xs)
+
+
+VERBOS_GRAVAR = {
+    "marcar", "wait", "click", "dblclick", "hover", "type", "fill", "press",
+    "mouse", "scroll", "scrollintoview", "upload", "select", "check", "uncheck",
+    "focus", "eval", "keydown", "keyup",
+}
+
+
+def passo_batch(passo):
+    """Passo de `gravar` → comando do agent-browser (valida verbo para nunca ignorar erro em silêncio)."""
+    tk = shlex.split(passo)
+    if not tk:
+        raise Falha("passo vazio em `gravar`")
+    if tk[0] == "marcar":
+        return ["eval", f"__demo.marcar({js_str(*tk[1:4])})"]
+    if tk[0] in ("fechar_guias", "clicar_se", "esperar_alvo", "esperar_texto"):
+        raise Falha(f"`{tk[0]}` só vale em `antes`/`preparar` (fora da gravação)")
+    if tk[0] not in VERBOS_GRAVAR:
+        raise Falha(f"verbo desconhecido em `gravar`: {tk[0]!r} (aceitos: {', '.join(sorted(VERBOS_GRAVAR))})")
+    return [alvo(t) for t in tk]
+
+
+def executar(nav, passos):
+    """Passos fora da gravação: comandos do agent-browser + verbos da skill."""
+    for passo in passos or []:
+        tk = shlex.split(passo)
+        v = tk[0]
+        if v == "marcar":
+            nav.js(f"__demo.marcar({js_str(*tk[1:4])})")
+        elif v == "esperar_alvo":  # esperar_alvo id tipo arg [segundos]
+            limite = time.time() + float(tk[4]) if len(tk) > 4 else time.time() + 20
+            while True:
+                try:
+                    nav.js(f"__demo.marcar({js_str(*tk[1:4])})")
+                    break
+                except Falha:
+                    if time.time() > limite:
+                        raise Falha(f"esperar_alvo: {tk[1]} não apareceu")
+                    time.sleep(0.5)
+        elif v == "esperar_texto":
+            nav("wait", "--fn", f"document.body.innerText.includes({json.dumps(tk[1], ensure_ascii=False)})")
+        elif v == "clicar_se":  # clicar_se tipo arg: clica só se o alvo existir (ex.: limpar um filtro)
+            try:
+                nav.js(f"__demo.marcar({js_str('se', *tk[1:3])})")
+            except Falha:
+                continue
+            nav("click", '[data-demo="se"]')
+            time.sleep(0.6)
+        elif v == "fechar_guias":
+            fechar_guias(nav)
+        else:
+            nav(*[alvo(t) for t in tk])
+
+
+def fechar_guias(nav):
+    """Guias e tours do produto aparecem em sequência e com atraso; fecha até 3 s sem nenhum."""
+    quieto = 0
+    for _ in range(20):
+        time.sleep(0.8)
+        if nav.js("!!document.querySelector('.driver-popover') || document.body.classList.contains('driver-active')"):
+            nav("press", "Escape")  # tour driver.js: o Escape fecha e devolve os cliques à página
+            quieto = 0
+            continue
+        for g in GUIAS:
+            try:
+                nav.js(f"__demo.marcar('guia','botao',{json.dumps(g)})")
+                break
+            except Falha:
+                continue
+        else:
+            quieto += 1
+            if quieto >= 4:
+                return
+            continue
+        quieto = 0
+        nav("click", '[data-demo="guia"]')
+
+
+def verificar_mascara(nav, momento):
+    res = json.loads(nav.js("window.__mascaraAplicar(); window.__mascaraVerificar()"))
+    if res["restos"]:
+        raise Falha(f"máscara incompleta ({momento}): {res['restos']} — acrescente pares em demo.yaml › mascara")
+    bloq = nav.js("(window.__guarda && window.__guarda.bloqueadas) || []")
+    if bloq:
+        raise Falha(f"guarda bloqueou escrita ({momento}): {sorted(set(bloq))}. Se for só leitura (conferir no "
+                    "controller), acrescente o caminho em demo.yaml › app.leituras; senão, tire o gesto da tomada.")
+
+
+def guarda_cfg(p):
+    ui = p.ui_url()
+    api = p.app.get("api") or p.app["ui"].replace("://ui.", "://api.", 1)
+    hosts = sorted({u.split("://", 1)[1].split("/")[0] for u in (ui, api)})
+    return api, {"hosts": hosts, "leituras": LEITURAS + p.app.get("leituras", []), "simulacoes": p.app.get("simulacoes", [])}
+
+
+def init_scripts(p):
+    api, cfg = guarda_cfg(p)
+    guarda = p.tmp / f"init-guarda-{p.marca}.js"
+    guarda.write_text(f"window.__GUARDA_CFG = {json.dumps(cfg)};\n" + (SCRIPTS / "guarda.js").read_text())
+    mascara = p.tmp / "init-mascara.js"
+    pares = (p.cfg.get("mascara") or {}).get("pares", [])
+    mascara.write_text(
+        f"window.__MASCARA_EXTRA = {json.dumps({'pares': pares}, ensure_ascii=False)};\n"
+        "(() => { const iniciar = () => {\n" + (SCRIPTS / "mascara.js").read_text()
+        + "\n}; if (document.body) iniciar(); else document.addEventListener('DOMContentLoaded', iniciar, { once: true }); })();\n")
+    return api, [guarda, mascara, SCRIPTS / "demo.js"]
+
+
+def sincronizar_pagina(p, nav):
+    """Atualiza guarda, máscara e ocultação de widgets flutuantes na sessão aberta (útil quando vários
+    episódios compartilham a mesma sessão do Chrome)."""
+    _, gcfg = guarda_cfg(p)
+    pares = (p.cfg.get("mascara") or {}).get("pares", [])
+    ocultar = p.app.get("ocultar_widgets", True)
+    nav.js(
+        f"(() => {{"
+        f" if (window.__guardaConfigurar) window.__guardaConfigurar({json.dumps(gcfg)});"
+        f" if (window.__mascaraConfigurar) window.__mascaraConfigurar({json.dumps({'pares': pares}, ensure_ascii=False)});"
+        f" const sid = '__demo_ocultar_widgets'; let st = document.getElementById(sid);"
+        f" if ({'true' if ocultar else 'false'}) {{"
+        f"   if (!st) {{ st = document.createElement('style'); st.id = sid; document.head.appendChild(st); }}"
+        f"   st.textContent = 'button[aria-label=\"Abrir assistente aitrus\"],[data-demo-oculto=\"1\"]{{display:none !important;}}';"
+        f"   for (const b of document.querySelectorAll('button,a')) {{"
+        f"     if (/Lançamento do Radar \\(teste\\)/i.test(b.textContent || '')) b.setAttribute('data-demo-oculto','1');"
+        f"   }}"
+        f" }} else if (st) {{ st.remove(); }}"
+        f"}})()"
+    )
+
+
+def abrir(p):
+    nav = Nav(p)
+    ui = p.ui_url()
+    rota, loja = p.app.get("rota", "/"), p.loja()
+    api, scripts = init_scripts(p)
+    altura = 1043  # janela do Chrome no WSLg: 143 px de barra → viewport de 900
+    for tentativa in range(2):
+        nav("close", check=False)
+        env = {**os.environ, "BETA_API_URL": api}
+        token = run(TOKEN_SH, env=env).stdout.strip()
+        url = f"{ui}/login?token={token}&cnpj={loja}&redirect_uri={rota}"
+        globais = ["--headed", "--profile", str(perfil(p)), "--args",
+                   # WebGL por software: no WSLg o Chrome sobe sem GPU, e o mapa do Radar (maplibre) não abre sem WebGL.
+                   f"--force-device-scale-factor=2\n--window-size={W},{altura}\n--use-angle=swiftshader\n--enable-unsafe-swiftshader"]
+        for s in scripts:
+            globais += ["--init-script", str(s)]
+        nav("open", url, globais=globais)  # saída descartada: nunca imprimir a URL com token
+        del token, url
+        nav("wait", "--fn", "!location.search.includes('token=') && document.body.innerText.trim().length > 200")
+        dpr, w, h = nav.js("[devicePixelRatio, innerWidth, innerHeight]")
+        if [dpr, w, h] == [2, W, H]:
+            break
+        altura += H - h
+    else:
+        raise Falha(f"viewport {w}×{h} a {dpr}× (esperado {W}×{H} a 2×)")
+    if not nav.js("location.pathname").startswith(rota.split("?")[0]):
+        raise Falha(f"login não chegou à rota {rota} (está em {nav.js('location.pathname')})")
+    pronto = p.app.get("pronto")
+    if pronto:
+        limite = time.time() + 120
+        while not nav.js(f"!!document.querySelector({json.dumps(pronto)})"):
+            if time.time() > limite:
+                raise Falha(f"tela não carregou: {pronto} ausente em 120 s (API e proxy no ar?)")
+            time.sleep(2)
+    executar(nav, ["fechar_guias", "press Escape"] + (p.cfg.get("preparar") or []))
+    sincronizar_pagina(p, nav)
+    verificar_mascara(nav, "abertura")
+    print(f"sessão {p.sessao} pronta: {ui}{rota} · loja {loja} · 1440×900 a 2× · máscara e guarda ativas")
+    print(f"navegar à mão: agent-browser --session {p.sessao} snapshot -i | click @eN | screenshot …")
+
+
+ESQUELETO = "[data-slot=skeleton],.animate-pulse,[aria-busy=true]"
+
+
+def esperar_tela(nav, limite=60):
+    """Rede parada e sem esqueletos/carregando visíveis (o skeleton do shadcn usa animate-pulse)."""
+    nav("wait", "--load", "networkidle", check=False)
+    fim = time.time() + limite
+    while nav.js(f"[...document.querySelectorAll({json.dumps(ESQUELETO)})].some(e => e.getClientRects().length)"):
+        if time.time() > fim:
+            raise Falha("a tela continua carregando (esqueletos visíveis) — API lenta ou fora do ar?")
+        time.sleep(1)
+    time.sleep(0.6)
+
+
+def shot(p, nome, rota=None):
+    nav = Nav(p)
+    if rota:
+        nav("open", p.ui_url() + rota)
+    esperar_tela(nav)
+    fechar_guias(nav)
+    sincronizar_pagina(p, nav)
+    verificar_mascara(nav, f"shot {nome}")
+    out = p.cap / f"{nome}.png"
+    nav("screenshot", str(out))
+    print(out)
+
+
+def intervalos_tomada(t, dur_rec):
+    """Retorna lista ordenada de intervalos [(ini, fim), …] a partir de `cortes:` (multi-corte não-destrutivo)
+    ou `corte:` (intervalo único). Padrão: tomada inteira."""
+    if t.get("cortes"):
+        segs = [(float(a), float(b)) for a, b in t["cortes"]]
+    elif t.get("corte"):
+        a, b = t["corte"]
+        segs = [(float(a), float(b))]
+    else:
+        segs = [(0.0, float(dur_rec))]
+    for a, b in segs:
+        if b <= a:
+            raise Falha(f"intervalo de corte inválido: [{a}, {b}]")
+    return segs
+
+
+def capturar(p, nomes):
+    nav = Nav(p)
+    tomadas = p.cfg.get("tomadas") or {}
+    durs_fala = json.loads(p.duracoes_path().read_text()) if p.duracoes_path().exists() else {}
+    for nome in nomes or list(tomadas):
+        t = tomadas[nome]
+        fechar_guias(nav)
+        sincronizar_pagina(p, nav)
+        executar(nav, t.get("antes"))
+        sincronizar_pagina(p, nav)
+        verificar_mascara(nav, f"{nome}, antes")
+        estaticas = nav.js("__demo.caixas()") or []
+        out = p.cap / f"{nome}.mp4"
+        out.unlink(missing_ok=True)
+        fps_rec = str(p.cfg.get("gravar_fps", 24))
+        cmds = [["record", "start", str(out), "--cursor", "--fps", fps_rec], ["eval", "__demo.t0()"]]
+        cmds += [passo_batch(s) for s in t["gravar"]]
+        cmds += [["eval", "__demo.caixas()"], ["record", "stop"]]
+        res = nav.batch(cmds)
+        falhas = [r for r in res if not r["success"]]
+        if falhas:
+            nav("record", "stop", check=False)
+            raise Falha(f"{nome}: {' '.join(falhas[0]['command'])} → {falhas[0]['error']}")
+        caixas = {}
+        for c in estaticas:
+            caixas.setdefault(c["id"], []).append({"t": 0, "caixa": c["caixa"]})
+        for r in res:
+            v = (r.get("result") or {}).get("result")
+            for c in v if isinstance(v, list) else [v] if isinstance(v, dict) and "caixa" in v else []:
+                caixas.setdefault(c["id"], []).append({"t": c["t"], "caixa": c["caixa"]})
+        (p.cap / f"{nome}.json").write_text(json.dumps({"caixas": caixas}, ensure_ascii=False, indent=1))
+        verificar_mascara(nav, f"{nome}, fim")
+        dur_rec = probe(out)
+        segs = intervalos_tomada(t, dur_rec)
+        util = sum(min(b, dur_rec) - a for a, b in segs)
+        msg = f"{nome}: {dur_rec:.2f} s → {out}"
+        if nome in durs_fala and durs_fala[nome] > 0:
+            vel = util / durs_fala[nome]
+            msg += f"  (útil {util:.1f}s × fala {durs_fala[nome]:.1f}s → {vel:.2f}×)"
+        print(msg, flush=True)
+        ultimo_fim = segs[-1][1]
+        if t.get("corte") or t.get("cortes"):
+            if ultimo_fim > dur_rec + 0.05:
+                print(f"  [AVISO] {nome}: corte termina em {ultimo_fim:.2f}s > gravação {dur_rec:.2f}s", flush=True)
+            elif dur_rec - ultimo_fim > 1.0:
+                print(f"  [AVISO] {nome}: gravação tem {dur_rec:.2f}s mas corte para em {ultimo_fim:.2f}s (ação final pode ser decepada!)", flush=True)
+        executar(nav, t.get("depois"))
+
+
+def tiras(p, nomes, fps=1):
+    """Gera tiras com timestamps em segundos (`capturas/<tomada>-tiras.jpg`) para escolher `cortes:` sem adivinhar."""
+    tomadas = p.cfg.get("tomadas") or {}
+    alvos = nomes or list(tomadas)
+    if not alvos:
+        alvos = sorted(f.stem for f in p.cap.glob("*.mp4"))
+    for nome in alvos:
+        src = p.captura_arq(nome, ".mp4")
+        if not src.exists():
+            raise Falha(f"captura ausente: {src}")
+        dur = probe(src)
+        n = max(1, int(dur * fps) + 1)
+        cols = min(6, n)
+        rows = max(1, -(-n // cols))
+        out = src.with_name(f"{nome}-tiras.jpg")
+        ff("-i", src, "-vf",
+           f"fps={fps},scale=480:-1,drawtext=text='%{{pts\\:flt}}':x=8:y=8:fontsize=24:fontcolor=yellow:box=1:boxcolor=black@0.7,tile={cols}x{rows}",
+           "-frames:v", 1, "-q:v", 3, out)
+        print(f"tira {nome} ({dur:.2f} s) → {out}")
+
+
+# ---------------------------------------------------------------- roteiro (Neon)
+
+def neon(p, ajuste=None):
+    pasta = p.dir / "neon"
+    base = (pasta / "brief.txt").read_text()
+    # diretrizes da aitrus entram em todo brief, antes do formato de saída
+    diretrizes = (SKILL / "referencias" / "diretrizes-roteiro.txt").read_text().strip()
+    i = base.find("Retorne SOMENTE JSON")
+    texto = p.dir / "referencia" / "texto-base.txt"
+    if texto.exists():  # texto do Andre (da gravação de referência) guia o argumento
+        diretrizes = ("TEXTO-BASE DO ANDRE (fala dele na gravação de referência, já limpa): mantenha o argumento, a "
+                      "ordem e os exemplos escolhidos; adapte ao formato (F08 e telas), à duração e à escuta, em fala "
+                      "natural. Não acrescente ideias que ele não disse nem corte o benefício de negócio.\n"
+                      + texto.read_text().strip() + "\n\n" + diretrizes)
+    base = (base[:i] + diretrizes + "\n\n" + base[i:]) if i >= 0 else (base.rstrip() + "\n\n" + diretrizes + "\n")
+    schema_nota = (
+        '\nRetorne SOMENTE JSON válido (sem markdown) no formato exato:\n'
+        '{"titulo": "...", "trechos": [{"id": "abertura", "tipo": "f08", "fala": "..."}, '
+        '{"id": "tomada1", "tipo": "tela", "tomada": "tomada1", "fala": "..."}]}\n'
+        'Use obrigatoriamente a chave "fala" (nunca "texto").\n'
+    )
+    if '"fala"' not in base:
+        base = base.rstrip() + "\n" + schema_nota
+    versoes = sorted(int(m.group(1)) for f in pasta.glob("roteiro-v*.json") if (m := re.match(r"roteiro-v(\d+)\.json", f.name)))
+    n = (versoes[-1] + 1) if versoes else 1
+    brief = base
+    if n > 1:
+        if not ajuste:
+            raise Falha("da v2 em diante, passe o arquivo com o ajuste pedido (o motivo medido ou ouvido)")
+        anterior = (pasta / f"roteiro-v{n - 1}.json").read_text().strip()
+        brief += f"\n\nSUA VERSÃO ANTERIOR (v{n - 1}):\n{anterior}\n"
+        dur = p.ins / "duracoes.json"
+        if dur.exists() and (p.ins / "voz-de.txt").read_text().strip() == f"v{n - 1}":
+            d = json.loads(dur.read_text())
+            br = lambda v: f"{v:.1f}".replace(".", ",")
+            medida = " · ".join(f"{k} {br(v)} s" for k, v in d.items())
+            brief += f"\nMEDIÇÃO REAL DA v{n - 1}: {medida} = {br(sum(d.values()))} s de fala.\n"
+        brief += "\n" + Path(ajuste).read_text().strip() + "\nRetorne o roteiro completo no mesmo formato JSON.\n"
+    (pasta / f"brief-v{n}.txt").write_text(brief)
+    with tempfile.TemporaryDirectory() as vazio:
+        out = subprocess.run(
+            ["agy", "--model", os.environ.get("DEMO_NEON", "gemini-4-neon-high"),
+             "--output-format", "json", "--disable-slash-commands", "--print-timeout", "180s",
+             "--settings", '{"permissions":{"deny":["read_file(*)","command(*)","read_url(*)","mcp(*)"]}}',
+             "-p", brief],
+            capture_output=True, text=True, cwd=vazio)
+    resp = None
+    try:
+        ev = json.loads(out.stdout.strip())
+        if ev.get("status") != "SUCCESS":
+            raise Falha(f"Neon: {ev.get('error')}")
+        resp = ev.get("response")
+    except ValueError:
+        for linha in out.stdout.splitlines():
+            try:
+                ev = json.loads(linha)
+            except ValueError:
+                continue
+            if ev.get("event") == "result":
+                r = ev["result"]
+                if r.get("status") != "SUCCESS":
+                    raise Falha(f"Neon: {r.get('error')}")
+                resp = r.get("response")
+    if not resp:
+        raise Falha(f"Neon sem resposta: {out.stderr[-400:]} (sem login? abrir `agy` e entrar)")
+    texto = re.sub(r"^```(?:json)?\s*|\s*```$", "", resp.strip())
+    rot = json.loads(texto)  # a saída do Neon é gravada como veio; nunca editar à mão
+    for t in rot["trechos"]:
+        if "fala" not in t and "texto" in t:
+            t["fala"] = t.pop("texto")
+        if not {"id", "tipo", "fala"} <= t.keys():
+            raise Falha(f"trecho sem id/tipo/fala: {t}")
+    (pasta / f"roteiro-v{n}.json").write_text(json.dumps(rot, ensure_ascii=False, indent=2) + "\n")
+    shutil.copyfile(pasta / f"roteiro-v{n}.json", pasta / "roteiro.json")
+    palavras = sum(len(t["fala"].split()) for t in rot["trechos"])
+    for t in rot["trechos"]:
+        print(f"{t['id']:>10} [{t['tipo']}{' ' + t.get('tomada', '') if t['tipo'] == 'tela' else ''}] {t['fala']}")
+    print(f"v{n}: {len(rot['trechos'])} trechos, {palavras} palavras → neon/roteiro.json")
+    if cita_aura(rot.get("titulo", ""), *(t["fala"] for t in rot["trechos"])):
+        print("ATENÇÃO: o roteiro cita Aura (o vídeo diz sempre aitrus): peça ajuste ao Neon")
+
+
+# ---------------------------------------------------------------- mídia (OpenRouter)
+
+def com_chave():
+    """Reexecuta o comando dentro do Infisical quando as chaves não estão no ambiente (nunca imprime)."""
+    faltam = [k for k in ("OPENROUTER_API_KEY", "ELEVENLABS_API_KEY") if not os.environ.get(k)]
+    if not faltam:
+        return
+    inf = shutil.which("infisical")
+    if not inf or os.environ.get("DEMO_SEM_INFISICAL"):
+        raise Falha(f"{', '.join(faltam)} ausente(s) e infisical indisponível")
+    env = {**os.environ, "DEMO_SEM_INFISICAL": "1"}
+    os.execvpe(inf, [inf, "run", "--silent", "--recursive", "--project-config-dir", str(INFISICAL_DIR), "--",
+                     sys.executable, *sys.argv], env)
+
+
+def openrouter(rota, payload=None, timeout=60):
+    headers = {"Authorization": "Bearer " + os.environ["OPENROUTER_API_KEY"]}
+    data = None
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(payload, ensure_ascii=False).encode()
+    req = urllib.request.Request("https://openrouter.ai/api/v1/" + rota, headers=headers, data=data)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.read()
+    except urllib.error.HTTPError as e:
+        try:
+            msg = json.load(e).get("error", {}).get("message", "")[:300]
+        except ValueError:
+            msg = ""
+        raise Falha(f"OpenRouter {rota}: HTTP {e.code} {msg}")
+
+
+def texto_tts(texto):
+    """Ajustes fonéticos só para o TTS (mantém a grafia oficial `aitrus` no roteiro e nas legendas).
+    `Aitrus` com A maiúsculo (sem acento nem hífen) garante a pronúncia paroxítona "Ái-trus" na ElevenLabs v4."""
+    return re.sub(r"\baitrus\b", "Aitrus", str(texto), flags=re.I)
+
+
+def elevenlabs(texto, seed=None):
+    """Locução PCM 24 kHz mono na voz VOZ."""
+    body = {"text": texto_tts(texto), "model_id": "eleven_v4", "language_code": "pt"}
+    if seed is not None:
+        body["seed"] = seed
+    req = urllib.request.Request(
+        f"https://api.elevenlabs.io/v1/text-to-speech/{VOZ}?output_format=pcm_24000",
+        headers={"xi-api-key": os.environ["ELEVENLABS_API_KEY"], "Content-Type": "application/json"},
+        data=json.dumps(body, ensure_ascii=False).encode())
+    try:
+        with urllib.request.urlopen(req, timeout=90) as r:
+            return r.read()
+    except urllib.error.HTTPError as e:
+        raise Falha(f"ElevenLabs: HTTP {e.code} {e.read()[:300].decode(errors='replace')}")
+
+
+def segundos(wav):
+    with wave.open(str(wav)) as w:
+        return w.getnframes() / w.getframerate()
+
+
+def transcrever(arquivos):
+    """Whisper local (faster-whisper small, CPU): {stem: [(início, fim, palavra)]}."""
+    codigo = (
+        "import json,sys\nfrom pathlib import Path\nfrom faster_whisper import WhisperModel\n"
+        "m=WhisperModel('small',device='cpu',compute_type='int8',cpu_threads=5)\nr={}\n"
+        "for a in sys.argv[1:]:\n"
+        "  s,_=m.transcribe(a,language='pt',beam_size=3,word_timestamps=True)\n"
+        "  r[Path(a).stem]=[(round(w.start,3),round(w.end,3),w.word.strip()) for x in s for w in x.words]\n"
+        "print(json.dumps(r,ensure_ascii=False))\n")
+    py = os.environ.get("DEMO_WHISPER_PY")
+    cmd = [py] if py else ["uv", "run", "--quiet", "--no-project", "--with", "faster-whisper", "python"]
+    return json.loads(run(*cmd, "-c", codigo, *arquivos).stdout)
+
+
+def voz(p):
+    com_chave()
+    trechos = p.trechos()
+    wavs = {}
+    for t in trechos:
+        wav = p.wav_trecho(t)
+        wavs[t["id"]] = wav
+        if wav.exists():
+            continue
+        raw = elevenlabs(t["fala"])
+        if len(raw) < 24000 or len(raw) % 2:
+            raise Falha(f"locução PCM inválida: {t['id']}")
+        part = wav.with_suffix(".part.wav")
+        # Corta o silêncio das pontas; 0,25 s de respiro antes e 0,35 s depois; nivela cada trecho em −26,5 LUFS.
+        ff("-f", "s16le", "-ar", "24000", "-ac", "1", "-i", "-",
+           "-af", "silenceremove=start_periods=1:start_threshold=-48dB,areverse,"
+                  "silenceremove=start_periods=1:start_threshold=-45dB,areverse,"
+                  "adelay=250:all=1,apad=pad_dur=0.35,asetpts=N/SR/TB",
+           "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le", part, input=raw)
+        ebu_t = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-i", str(part), "-af", "ebur128", "-f", "null", "-"],
+                               capture_output=True, text=True).stderr
+        m_i = re.findall(r"I:\s+(-?[\d.]+) LUFS", ebu_t)
+        if m_i:
+            g = -26.5 - float(m_i[-1])
+            if abs(g) > 0.3:
+                part2 = wav.with_suffix(".norm.wav")
+                ff("-i", part, "-af", f"volume={g:.2f}dB,alimiter=limit=0.89:level=0", "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le", part2)
+                part2.replace(part)
+        part.replace(wav)
+        wav.with_suffix(".txt").write_text(f"{VOZ}|{t['fala']}")
+    dur = {t["id"]: round(segundos(wavs[t["id"]]), 3) for t in trechos}
+    p.duracoes_path().write_text(json.dumps(dur, indent=2) + "\n")
+    versoes = sorted((p.dir / "neon").glob("roteiro-v*.json"), key=lambda f: int(re.findall(r"\d+", f.name)[0]))
+    if p.marca == "aitrus":
+        (p.ins / "voz-de.txt").write_text(versoes[-1].stem.removeprefix("roteiro-") if versoes else "")
+    # Transcrição em cache por arquivo WAV + hash do conteúdo (invalida automaticamente se o WAV mudar).
+    ouvido, faltando = {}, []
+    for t in trechos:
+        w = wavs[t["id"]]
+        cw = w.with_suffix(".words.json")
+        w_hash = hashlib.sha256(w.read_bytes()).hexdigest()[:16]
+        hit = None
+        if cw.exists():
+            try:
+                dado = json.loads(cw.read_text())
+                if isinstance(dado, dict) and dado.get("wav_sha256") == w_hash and isinstance(dado.get("words"), list):
+                    hit = dado["words"]
+                elif isinstance(dado, list) and cw.stat().st_mtime >= w.stat().st_mtime:
+                    hit = dado
+            except (ValueError, OSError):
+                hit = None
+        if hit is not None:
+            ouvido[t["id"]] = hit
+        else:
+            faltando.append((t["id"], w, cw, w_hash))
+    if faltando:
+        res = transcrever([w for _, w, _, _ in faltando])
+        for tid, w, cw, w_hash in faltando:
+            cw.write_text(json.dumps({"wav_sha256": w_hash, "words": res[w.stem]}, ensure_ascii=False))
+            ouvido[tid] = res[w.stem]
+    p.transcricao_path().write_text(json.dumps(ouvido, ensure_ascii=False, indent=1))
+    for t in trechos:
+        heard = " ".join(w[2] for w in ouvido[t["id"]])
+        sim = parecido(t["fala"], heard)
+        # Guarda fonética: se a ElevenLabs v4 ler "Aitrus" como inglês ("eitrus/eitros/etrus"), tenta outros seeds.
+        if p.marca == "aitrus" and re.search(r"\baitrus\b", t["fala"], re.I) and re.search(r"\b(eitrus|eitros|etrus)\b", heard, re.I):
+            w = wavs[t["id"]]
+            cw = w.with_suffix(".words.json")
+            for seed in (22, 77, 104, 211):
+                raw = elevenlabs(t["fala"], seed=seed)
+                part = w.with_suffix(".part.wav")
+                ff("-f", "s16le", "-ar", "24000", "-ac", "1", "-i", "-",
+                   "-af", "silenceremove=start_periods=1:start_threshold=-48dB,areverse,"
+                          "silenceremove=start_periods=1:start_threshold=-45dB,areverse,"
+                          "adelay=250:all=1,apad=pad_dur=0.35,asetpts=N/SR/TB",
+                   "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le", part, input=raw)
+                part.replace(w)
+                res_try = transcrever([w])[w.stem]
+                heard_try = " ".join(x[2] for x in res_try)
+                if not re.search(r"\b(eitrus|eitros|etrus)\b", heard_try, re.I):
+                    w_hash = hashlib.sha256(w.read_bytes()).hexdigest()[:16]
+                    cw.write_text(json.dumps({"wav_sha256": w_hash, "words": res_try}, ensure_ascii=False))
+                    ouvido[t["id"]] = res_try
+                    dur[t["id"]] = round(segundos(w), 3)
+                    heard, sim = heard_try, parecido(t["fala"], heard_try)
+                    print(f"  [pronúncia] {t['id']} corrigido com seed={seed}")
+                    break
+        print(f"{t['id']:>10} {dur[t['id']]:5.2f} s  {sim:.0%}  ouvido: {heard}")
+    p.duracoes_path().write_text(json.dumps(dur, indent=2) + "\n")
+    p.transcricao_path().write_text(json.dumps(ouvido, ensure_ascii=False, indent=1))
+    total = sum(dur.values())
+    extra = (VINHETA if p.marca_cfg["vinheta"] else 0.0) + (FECHO if p.marca_cfg["fecho"] else 0.0)
+    alvo, tol = p.cfg.get("duracao", 45) - extra, p.cfg.get("tolerancia", 5)
+    fora = abs(total - alvo) > tol
+    print(f"[{p.marca}] fala total: {total:.1f} s (alvo {alvo:.0f} ± {tol} s){'  ← FORA DA FAIXA: leve a medição ao Neon' if fora else ''}")
+    checar_audios(p, imprimir=True)
+
+
+def imagem_f08(p):
+    return Path(p.cfg.get("f08_imagem") or ASSETS / "f08.jpg")
+
+
+def assinatura_f08_trecho(p, t):
+    """Fala resolvida (com a voz) + imagem de referência: trechos sem menção à marca compartilham cache."""
+    chave = f"{VOZ}|{t['fala']}|{hashlib.sha256(imagem_f08(p).read_bytes()).hexdigest()}"
+    return hashlib.sha256(chave.encode()).hexdigest()[:12]
+
+
+def f08_arquivo(p, t):
+    return p.ins / "f08" / f"f08-{t['id']}-{assinatura_f08_trecho(p, t)}.mp4"
+
+
+def f08(p):
+    """Gera e cacheia cada trecho F08 separadamente (preço linear US$ 0,05/s).
+    Trocar a marca só regera os trechos F08 cuja fala efetivamente mudou."""
+    com_chave()
+    pasta = p.ins / "f08"
+    (pasta / "recibos").mkdir(parents=True, exist_ok=True)
+    ref = imagem_f08(p)
+    img_b64 = "data:image/jpeg;base64," + base64.b64encode(ref.read_bytes()).decode()
+    for t in p.trechos("f08"):
+        sig = assinatura_f08_trecho(p, t)
+        alvo_mp4 = pasta / f"f08-{t['id']}-{sig}.mp4"
+        recibo = pasta / "recibos" / f"f08-{t['id']}-{sig}.json"
+        if alvo_mp4.exists():
+            print(f"F08 [{t['id']}] reaproveitada do cache: {alvo_mp4}")
+            continue
+        wav = p.wav_trecho(t)
+        if not wav.exists():
+            raise Falha(f"áudio ausente para {t['id']}: rode `demo voz {p.dir} --marca {p.marca}` primeiro")
+        narr = pasta / f"narracao-{t['id']}-{sig}.mp3"
+        ff("-i", wav, "-c:a", "libmp3lame", "-b:a", "192k", narr)
+        if recibo.exists() and json.loads(recibo.read_text()).get("job"):
+            job = json.loads(recibo.read_text())["job"]
+        else:
+            payload = {
+                "model": "heygen/heygen-avatar-6-turbo", "resolution": "1080p", "prompt": F08_PROMPT,
+                "provider": {"options": {"heygen": {"motion_expressiveness": "less"}}},  # sem duration: vem do áudio
+                "input_references": [
+                    {"type": "image_url", "image_url": {"url": img_b64}},
+                    {"type": "audio_url", "audio_url": {"url": "data:audio/mpeg;base64," + base64.b64encode(narr.read_bytes()).decode()}},
+                ]}
+            for tentativa in range(1, 7):
+                try:
+                    job = json.loads(openrouter("videos", payload, timeout=180))["id"]
+                    break
+                except Falha as e:
+                    msg = str(e)
+                    if ("in_flight" in msg or "in-flight" in msg or "exceeds your available credits" in msg) and tentativa < 7:
+                        print(f"OpenRouter com reserva em voo/assentamento (tentativa {tentativa}/7); aguardando 30 s…", flush=True)
+                        time.sleep(30)
+                        continue
+                    raise
+            recibo.write_text(json.dumps({"job": job, "trecho": t["id"], "marca": p.marca, "enviado": time.time()}))
+            print(f"F08 [{t['id']}] enviada (job {job}); aguardando…", flush=True)
+        limite = time.monotonic() + 900
+        while time.monotonic() < limite:
+            time.sleep(6)
+            try:
+                st = json.loads(openrouter(f"videos/{job}"))
+            except (Falha, OSError, ValueError) as e:
+                print(f"consulta falhou: {e}", flush=True)
+                continue
+            if st["status"] in ("pending", "processing", "queued", "running", "in_progress"):
+                continue
+            custo = (st.get("usage") or {}).get("cost")
+            recibo.write_text(json.dumps({"job": job, "trecho": t["id"], "marca": p.marca, "status": st["status"],
+                                          "custo": custo, "erro": st.get("error")}))
+            if st["status"] != "completed":
+                raise Falha(f"F08 [{t['id']}] {st['status']}: {st.get('error')}")
+            mp4 = openrouter(f"videos/{job}/content?index=0", timeout=120)
+            if len(mp4) < 1000 or b"ftyp" not in mp4[:40]:
+                raise Falha(f"download da F08 [{t['id']}] não é MP4")
+            alvo_mp4.with_suffix(".part").write_bytes(mp4)
+            alvo_mp4.with_suffix(".part").rename(alvo_mp4)
+            print(f"F08 [{t['id']}] pronta: {alvo_mp4} · {probe(alvo_mp4):.2f} s · US$ {custo}")
+            break
+        else:
+            raise Falha(f"F08 [{t['id']}] não terminou em 15 min (job {job}; rode de novo para continuar esperando)")
+
+
+def cita_aura(*textos):
+    return bool(re.search(r"\baura\b", " ".join(textos), re.I))
+
+
+def cita_aitrus(*textos):
+    return bool(re.search(r"\b(aitrus|aitros|itrus)\b", " ".join(textos), re.I))
+
+
+def f08_atual(p):
+    arquivos = {}
+    for t in p.trechos("f08"):
+        mp4 = f08_arquivo(p, t)
+        if not mp4.exists():
+            raise Falha(f"F08 ausente para trecho {t['id']} ({p.marca}): rode `demo f08 {p.dir} --marca {p.marca}`")
+        arquivos[t["id"]] = mp4
+    return arquivos
+
+
+# ---------------------------------------------------------------- montagem
+
+def fonte(tam, peso=500, display=False):
+    """Carrega Archivo (display) ou DM Sans selecionando os eixos variáveis pelo nome (Weight / Optical)."""
+    from PIL import ImageFont
+    f = ImageFont.truetype(str(MARCA / "fontes" / ("Archivo-variavel.ttf" if display else "DMSans-variavel.ttf")), tam)
+    vals = []
+    for a in f.get_variation_axes():
+        nome = a.get("name", b"")
+        if b"Weight" in nome:
+            vals.append(peso)
+        elif b"Optical" in nome:
+            vals.append(max(a["minimum"], min(a["maximum"], tam * 0.75)))
+        else:
+            vals.append(a["default"])
+    f.set_variation_by_axes(vals)
+    return f
+
+
+def cartela(p):
+    """Sobreposição da abertura (sobre a F08): faixa noite à esquerda, logo (só aitrus), selo e título."""
+    from PIL import Image, ImageDraw
+    img = Image.new("RGBA", (W, H))
+    d = ImageDraw.Draw(img)
+    for x in range(780):
+        d.line((x, 0, x, H), fill=(14, 26, 43, int(250 * min(1, (780 - x) / 270))))
+    if p.marca_cfg["logo_cartela"]:
+        logo = Image.open(MARCA / "logo" / "aitrus-noite.png").convert("RGBA")
+        logo = logo.crop(logo.getbbox())
+        logo = logo.resize((171, round(logo.height * 171 / logo.width)), Image.Resampling.LANCZOS)
+        img.paste(logo, (77, 68), logo)
+    selo = resolver_marca(p.cfg.get("selo", p.marca_cfg["selo_padrao"]), p.marca)
+    d.text((77, 265), selo, font=fonte(30, 660), fill="#b9d0ee")
+    titulo = p.cfg.get("titulo") or [p.roteiro().get("titulo", "")]
+    for i, linha in enumerate([titulo] if isinstance(titulo, str) else titulo):
+        d.text((72, 318 + 99 * i), resolver_marca(linha, p.marca), font=fonte(102, 810, True), fill="white")
+    out = p.tmp / f"titulo-{p.marca}.png"
+    img.save(out)
+    return out
+
+
+def curva(keys, campo):
+    """Expressão ffmpeg (variável it) que interpola o campo com smoothstep entre quadros-chave."""
+    expr = str(keys[-1][campo])
+    for a, b in reversed(list(zip(keys, keys[1:]))):
+        u = f"clip((it-{a['t']})/{b['t'] - a['t']},0,1)"
+        expr = f"if(lt(it,{b['t']}),{a[campo]}+({b[campo] - a[campo]})*{u}*{u}*(3-2*{u}),{expr})"
+    return f"if(lt(it,{keys[0]['t']}),{keys[0][campo]},{expr})"
+
+
+def camera(p, nome):
+    """Resolve a câmera: {t?, zoom?, cx/cy?, alvo?} → {t, cx, cy, z}; t no relógio da GRAVAÇÃO (s desde o
+    `record start`), o mesmo das marcações; sem t, vale o instante em que o alvo foi marcado."""
+    t = p.cfg["tomadas"][nome]
+    meta = p.captura_arq(nome, ".json")
+    caixas = json.loads(meta.read_text())["caixas"] if meta.exists() else {}
+    keys = []
+    for k in t.get("camera") or [{"t": 0, "zoom": 1.0}]:
+        cx, cy, z, quando = W / 2, H / 2, k.get("zoom", 1.0), k.get("t")
+        if "alvo" in k:
+            if k["alvo"] not in caixas:
+                raise Falha(f"câmera de {nome}: alvo {k['alvo']} sem caixa (marque-o com `marcar` na tomada)")
+            x, y, w, h = caixas[k["alvo"]][-1]["caixa"]
+            quando = caixas[k["alvo"]][-1]["t"] if quando is None else quando
+            cx, cy = x + w / 2, y + h / 2
+            z = k.get("zoom") or round(max(1.0, min(2.0, 0.45 * W / max(w, 1), 0.6 * H / max(h, 1))), 2)
+        cx, cy = k.get("cx", cx), k.get("cy", cy)
+        if quando is None:
+            raise Falha(f"câmera de {nome}: quadro-chave sem t nem alvo")
+        keys.append({"t": quando, "cx": round(cx), "cy": round(cy), "z": z})
+    return sorted(keys, key=lambda k: k["t"])
+
+
+def mapear_tempo_cortes(t_rec, segs):
+    """Mapeia um timestamp do relógio da gravação original para a linha do tempo concatenada dos intervalos `segs`."""
+    acum = 0.0
+    for a, b in segs:
+        if t_rec <= a:
+            return acum
+        if t_rec <= b:
+            return acum + (t_rec - a)
+        acum += b - a
+    return acum
+
+
+def tela(p, nome, dur, out):
+    t = p.cfg["tomadas"][nome]
+    src = p.captura_arq(nome, ".mp4")
+    dur_rec = probe(src)
+    segs = intervalos_tomada(t, dur_rec)
+    total_util = sum(b - a for a, b in segs)
+    speed = total_util / dur
+    # Quadros-chave do relógio da gravação → relógio do trecho (multi-corte e velocidade aplicados).
+    keys = [{**k, "t": round(mapear_tempo_cortes(k["t"], segs) / speed, 3)} for k in camera(p, nome)]
+    z, cx, cy = curva(keys, "z"), curva(keys, "cx"), curva(keys, "cy")
+    # Fonte 2×: centro em px de entrada = 2·cx; janela = iw/zoom (a curva explícita, não `zoom`).
+    x = f"max(0,min(iw-iw/({z}),2*({cx})-iw/({z})/2))"
+    y = f"max(0,min(ih-ih/({z}),2*({cy})-ih/({z})/2))"
+    pos = (f"setpts=(PTS-STARTPTS)/{speed},fps={FPS},"
+           f"zoompan=z='{z}':x='{x}':y='{y}':d=1:s={W}x{H}:fps={FPS},tpad=stop_mode=clone:stop_duration=1,setsar=1")
+    if len(segs) == 1:
+        ini, fim = segs[0]
+        ff("-i", src, "-vf", f"trim={ini}:{fim},{pos}", "-t", f"{dur:.4f}", "-an",
+           "-c:v", "libx264", "-preset", "fast", "-crf", 16, "-pix_fmt", "yuv420p", "-threads", 3, out)
+    else:
+        partes = [f"[0:v]trim={a}:{b},setpts=PTS-STARTPTS[v{i}]" for i, (a, b) in enumerate(segs)]
+        labels = "".join(f"[v{i}]" for i in range(len(segs)))
+        fc = ";".join(partes) + f";{labels}concat=n={len(segs)}:v=1:a=0,{pos}[v]"
+        ff("-i", src, "-filter_complex", fc, "-map", "[v]", "-t", f"{dur:.4f}", "-an",
+           "-c:v", "libx264", "-preset", "fast", "-crf", 16, "-pix_fmt", "yuv420p", "-threads", 3, out)
+    if abs(speed - 1) > 0.15:
+        print(f"  aviso: {nome} toca a {speed:.2f}× (ajuste `corte`/`cortes` ou os waits da tomada)")
+
+
+def clipe(src, dur, out, ini=0.0, sobre=None):
+    lead = max(0.0, -ini)  # ini negativo segura o 1º quadro
+    args = ["-loop", "1", "-framerate", FPS] if src.suffix.lower() in (".png", ".jpg", ".jpeg") else (["-ss", f"{ini:.4f}"] if ini > 0 else [])
+    args += ["-i", src]
+    vf = (f"scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1,fps={FPS},"
+          f"tpad=start_mode=clone:start_duration={lead:.3f}:stop_mode=clone:stop_duration=1")
+    if sobre:
+        args += ["-loop", "1", "-i", sobre, "-filter_complex", f"[0:v]{vf}[b];[b][1:v]overlay=shortest=1[v]", "-map", "[v]"]
+    else:
+        args += ["-vf", vf]
+    ff(*args, "-t", f"{dur:.4f}", "-an", "-c:v", "libx264", "-preset", "fast", "-crf", 16, "-pix_fmt", "yuv420p",
+       "-threads", 3, out)
+
+
+def fonte_legenda(pasta_tmp, tam_px=33):
+    """Instancia DM Sans 700 estática (o libass ignora peso em fonte variável) com nome próprio."""
+    from fontTools.ttLib import TTFont
+    from fontTools.varLib.instancer import instantiateVariableFont
+    pasta = pasta_tmp / "fontes-legenda"
+    pasta.mkdir(parents=True, exist_ok=True)
+    dst = pasta / "DMSansLegenda-Bold.ttf"
+    if not dst.exists():
+        f = instantiateVariableFont(
+            TTFont(str(MARCA / "fontes" / "DMSans-variavel.ttf")),
+            {"wght": 700, "opsz": tam_px * 0.75},
+        )
+        nm = f["name"]
+        for rec in list(nm.names):
+            if rec.nameID in (1, 2, 3, 4, 6, 16, 17):
+                nm.removeNames(nameID=rec.nameID)
+        for nid, val in [(1, "DM Sans Legenda"), (2, "Regular"), (3, "DMSansLegenda-Bold"),
+                         (4, "DM Sans Legenda"), (6, "DMSansLegenda-Bold")]:
+            nm.setName(val, nid, 3, 1, 0x409)
+        f["OS/2"].usWeightClass = 400
+        f.save(str(dst))
+    f2 = TTFont(str(dst))
+    os2, upm = f2["OS/2"], f2["head"].unitsPerEm
+    return pasta, upm / (os2.usWinAscent + os2.usWinDescent)
+
+
+def ts(t):
+    n = round(100 * max(0.0, t))
+    return f"{n // 360000}:{n // 6000 % 60:02}:{n // 100 % 60:02}.{n % 100:02}"
+
+
+def legendas(p, trechos, dur, offset=0.0):
+    """Legenda no padrão video-quadros.html: DM Sans 700 estática, 33 px em 1440, caixa preta 75% com cantos 8 px,
+    <= 42 caracteres/linha, alinhando roteiro × transcrição via difflib."""
+    ouvido = json.loads(p.transcricao_path().read_text())
+    escala = W / 1920
+    tam_px = round(44 * escala)  # 33 px
+    pasta_fontes, fator = fonte_legenda(p.tmp, tam_px)
+    fs = tam_px / fator
+    fl = fonte(tam_px, 700)
+    pad_x, pad_y, raio = round(28 * escala), round(10 * escala), round(8 * escala)
+    bh = round(tam_px * 1.2 + 2 * pad_y)
+    base = round(H * 0.90)
+    top = base - bh
+    k = 0.5523
+    cab = (
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1440\nPlayResY: 900\nWrapStyle: 2\nScaledBorderAndShadow: yes\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, "
+        "Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, "
+        "MarginR, MarginV, Encoding\n"
+        f"Style: Legenda,DM Sans Legenda,{fs:.1f},&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,5,0,0,0,1\n"
+        f"Style: Caixa,DM Sans Legenda,{fs:.1f},&H40000000,&H40000000,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1\n\n"
+        "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    )
+    norm_w = lambda s: re.sub(r"[^\wà-ú]", "", s.lower())
+    corpo = ""
+    t = offset
+    for tr in trechos:
+        heard = ouvido[tr["id"]]
+        rot = tr["fala"].strip().split()
+        sm = difflib.SequenceMatcher(a=[norm_w(w[2]) for w in heard], b=[norm_w(w) for w in rot], autojunk=False)
+        tempo = [None] * len(rot)
+        for blk in sm.get_matching_blocks():
+            for j in range(blk.size):
+                tempo[blk.b + j] = (heard[blk.a + j][0], heard[blk.a + j][1])
+        for i in range(len(rot)):
+            if tempo[i] is None:
+                antes = next((tempo[j] for j in range(i - 1, -1, -1) if tempo[j]), (0.0, 0.0))
+                depois = next((tempo[j] for j in range(i + 1, len(rot)) if tempo[j]), (antes[1], antes[1]))
+                tempo[i] = (antes[1], max(antes[1], depois[0]))
+        frases, cur_f = [], []
+        for i, w in enumerate(rot):
+            cur_f.append(i)
+            if re.search(r"[.?!:]$", w):
+                frases.append(cur_f)
+                cur_f = []
+        if cur_f:
+            frases.append(cur_f)
+        linhas = []
+        for fr in frases:
+            txt_f = " ".join(rot[i] for i in fr)
+            n = max(1, -(-len(txt_f) // 42))
+            alvo_ch = len(txt_f) / n
+            cur = []
+            for i in fr:
+                prox = " ".join(rot[j] for j in cur + [i])
+                if cur and (len(prox) > 42 or len(" ".join(rot[j] for j in cur)) >= alvo_ch):
+                    linhas.append(cur)
+                    cur = []
+                cur.append(i)
+            if cur:
+                linhas.append(cur)
+        for idx, ln in enumerate(linhas):
+            ini, fim = tempo[ln[0]][0], tempo[ln[-1]][1]
+            prox_ini = tempo[linhas[idx + 1][0]][0] if idx + 1 < len(linhas) else dur[tr["id"]]
+            a = max(0.05, ini)
+            b = min(dur[tr["id"]] - 0.03, prox_ini - 0.04, fim + 0.6)
+            texto = " ".join(rot[i] for i in ln)
+            w = round(fl.getlength(texto) + 2 * pad_x)
+            h, r = bh, raio
+            c = r * (1 - k)
+            caminho = (f"m {r} 0 l {w - r} 0 b {w - c} 0 {w} {c} {w} {r} l {w} {h - r} b {w} {h - c} {w - c} {h} {w - r} {h} "
+                       f"l {r} {h} b {c} {h} 0 {h - c} 0 {h - r} l 0 {r} b 0 {c} {c} 0 {r} 0")
+            sa, sb = ts(t + a), ts(t + max(a + 0.1, b))
+            corpo += f"Dialogue: 0,{sa},{sb},Caixa,,0,0,0,,{{\\pos({(W - w) // 2},{top})\\p1\\1c&H000000&\\1a&H40&}}{caminho}\n"
+            corpo += f"Dialogue: 1,{sa},{sb},Legenda,,0,0,0,,{{\\pos({W // 2},{top + bh // 2})}}{texto}\n"
+        t += dur[tr["id"]]
+    ass_path = p.tmp / f"legendas-{p.marca}.ass"
+    ass_path.write_text(cab + corpo, encoding="utf-8")
+    return ass_path, pasta_fontes
+
+
+def montar(p, rascunho=False):
+    if p.cfg.get("gerador"):
+        gen = p.dir / p.cfg["gerador"]
+        if not gen.exists():
+            raise Falha(f"gerador não encontrado: {gen}")
+        run(sys.executable, gen, "--modo", "rascunho" if rascunho else "final", "--marca", p.marca, capture=False)
+        return
+    trechos = p.trechos()
+    dur = {k: round(v * FPS) / FPS for k, v in json.loads(p.duracoes_path().read_text()).items()}
+    faltam = [t["id"] for t in trechos if t["tipo"] == "tela" and not p.captura_arq(t["id"], ".mp4").exists()]
+    if faltam:
+        raise Falha(f"tomadas sem gravação: {faltam} (o id do trecho é o nome da tomada em demo.yaml)")
+    if rascunho:
+        f08_arqs = {t["id"]: imagem_f08(p) for t in trechos if t["tipo"] == "f08"}
+    else:
+        f08_arqs = f08_atual(p) if any(t["tipo"] == "f08" for t in trechos) else {}
+    cortes = p.tmp / f"cortes-{p.marca}{'-rascunho' if rascunho else ''}"
+    cortes.mkdir(exist_ok=True)
+    titulo = cartela(p)
+    f08_ids = [t["id"] for t in trechos if t["tipo"] == "f08"]
+    vinheta_dur = VINHETA if p.marca_cfg["vinheta"] else 0.0
+    fecho_dur = FECHO if p.marca_cfg["fecho"] else 0.0
+    plano = []
+    if p.marca_cfg["vinheta"]:
+        plano.append(("vinheta", lambda o: clipe(ASSETS / "vinheta-abertura.mp4", VINHETA, o)))
+    for tr in trechos:
+        k, n = tr["id"], dur[tr["id"]]
+        if tr["tipo"] == "f08":
+            primeira = k == f08_ids[0]
+            plano.append((k, lambda o, src=f08_arqs[k], n=n, primeira=primeira:
+                          clipe(src, n, o, 0.0, titulo if primeira else None)))
+        else:
+            plano.append((k, lambda o, k=k, n=n: tela(p, k, n, o)))
+    if p.marca_cfg["fecho"]:
+        fecho_src = ASSETS / "fecho.mp4" if (ASSETS / "fecho.mp4").exists() else ASSETS / "fecho.png"
+        plano.append(("fecho", lambda o: clipe(fecho_src, FECHO, o)))
+    arquivos = []
+    for i, (k, fazer) in enumerate(plano):
+        o = cortes / f"{i:02d}-{k}.mp4"
+        fazer(o)
+        arquivos.append(o)
+        print(f"corte {o.name}: {probe(o):.2f} s", flush=True)
+    (cortes / "lista.txt").write_text("".join(f"file '{a.as_posix()}'\n" for a in arquivos))
+    (cortes / "voz.txt").write_text("".join(f"file '{p.wav_trecho(t).as_posix()}'\n" for t in trechos))
+    ass_path, pasta_fontes = legendas(p, trechos, dur, offset=vinheta_dur)
+    fala = sum(dur[t["id"]] for t in trechos)
+    total, fim = vinheta_dur + fala + fecho_dur, vinheta_dur + fala
+    # A voz entra na mixagem a −15,5 LUFS (o MP4 fecha perto de −16), qualquer que seja o nível do provedor.
+    ebu = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-f", "concat", "-safe", "0", "-i", str(cortes / "voz.txt"),
+                          "-af", "ebur128", "-f", "null", "-"], capture_output=True, text=True).stderr
+    ganho = -15.5 - float(re.findall(r"I:\s+(-?[\d.]+) LUFS", ebu)[-1])
+    delay_ms = int(vinheta_dur * 1000)
+    voz_filtro = (f"[1:a]aformat=sample_rates=48000:channel_layouts=stereo,"
+                  f"{f'adelay={delay_ms}:all=1,' if delay_ms else ''}volume={ganho:.1f}dB[voz];")
+    if p.marca_cfg["logo_sonoro"]:
+        audio = (
+            voz_filtro
+            + "[2:a]aformat=sample_rates=48000:channel_layouts=stereo,atrim=duration=2,volume=-9dB[m1];"
+            + f"[2:a]aformat=sample_rates=48000:channel_layouts=stereo,atrim=duration=2,volume=-9dB,adelay={int(fim * 1000)}:all=1[m2];"
+            + f"[3:a]aformat=sample_rates=48000:channel_layouts=stereo,atrim=duration={total:.3f},volume=-30dB,"
+            + f"afade=t=in:d=1.2,afade=t=out:st={total - 1.6:.3f}:d=1.6[trilha];"
+            + "[voz][m1][m2][trilha]amix=inputs=4:normalize=0,alimiter=limit=0.86:level=0,aresample=48000,asetpts=N/SR/TB[a]"
+        )
+        inputs_audio = ["-i", SOM / "logo.wav", "-stream_loop", "-1", "-i", SOM / "trilha.mp3"]
+    else:
+        audio = (
+            voz_filtro
+            + f"[2:a]aformat=sample_rates=48000:channel_layouts=stereo,atrim=duration={total:.3f},volume=-30dB,"
+            + f"afade=t=in:d=0.8,afade=t=out:st={max(0.1, total - 1.2):.3f}:d=1.2[trilha];"
+            + "[voz][trilha]amix=inputs=2:normalize=0,alimiter=limit=0.86:level=0,aresample=48000,asetpts=N/SR/TB[a]"
+        )
+        inputs_audio = ["-stream_loop", "-1", "-i", SOM / "trilha.mp3"]
+    saida = p.saida_mp4()
+    if rascunho:
+        saida = saida.with_stem(saida.stem + "-rascunho")
+    part = saida.with_suffix(".part.mp4")
+    vf_final = f"ass={ass_path}:fontsdir={pasta_fontes}"
+    if rascunho:
+        vf_final += ",scale=960:600:flags=lanczos,fps=24"
+    ff("-f", "concat", "-safe", "0", "-i", cortes / "lista.txt", "-f", "concat", "-safe", "0", "-i", cortes / "voz.txt",
+       *inputs_audio, "-filter_complex", audio, "-map", "0:v:0", "-map", "[a]",
+       "-vf", vf_final,
+       "-c:v", "libx264", "-preset", "veryfast" if rascunho else "medium", "-crf", 25 if rascunho else 17,
+       "-c:a", "aac", "-b:a", "128k" if rascunho else "192k", "-pix_fmt", "yuv420p",
+       "-movflags", "+faststart", "-threads", 3, "-t", f"{total:.3f}", part)
+    part.replace(saida)
+    print(f"MP4 [{p.marca}{' · rascunho' if rascunho else ''}] · {total:.2f} s → {saida}")
+
+
+# ---------------------------------------------------------------- conferência
+
+def normal(texto):
+    texto = unicodedata.normalize("NFKD", texto.lower())
+    return re.sub(r"[^a-z0-9 ]", " ", "".join(c for c in texto if not unicodedata.combining(c))).split()
+
+
+def parecido(a, b):
+    return difflib.SequenceMatcher(None, normal(a), normal(b)).ratio()
+
+
+def checar_audios(p, imprimir=True):
+    """Auditoria determinística dos WAVs e do roteiro (LUFS por trecho, picos, margens de silêncio,
+    formato, integridade do cache de transcrição, guarda de marca e neutralidade dos trechos F08)."""
+    trechos = p.trechos()
+    linhas, erros, avisos = [], [], []
+    metricas = []
+    for t in trechos:
+        w = p.wav_trecho(t)
+        if not w.exists():
+            erros.append(f"{t['id']}: WAV ausente ({w.name})")
+            continue
+        info = json.loads(subprocess.check_output(
+            ["ffprobe", "-v", "error", "-select_streams", "a:0",
+             "-show_entries", "stream=sample_rate,channels", "-show_entries", "format=duration",
+             "-of", "json", str(w)], text=True))
+        sr = int(info["streams"][0]["sample_rate"])
+        ch = int(info["streams"][0]["channels"])
+        dur = float(info["format"]["duration"])
+        ebu = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-nostats", "-i", str(w),
+             "-af", "ebur128=peak=true,silencedetect=n=-40dB:d=0.03", "-f", "null", "-"],
+            capture_output=True, text=True).stderr
+        m_i = re.findall(r"I:\s+(-?[\d.]+) LUFS", ebu)
+        m_tp = re.findall(r"Peak:\s+(-?[\d.]+) dBFS", ebu)
+        lufs = float(m_i[-1]) if m_i else -99.0
+        peak = float(m_tp[-1]) if m_tp else -99.0
+        starts = [float(x) for x in re.findall(r"silence_start:\s*([\d.]+)", ebu)]
+        ends = [float(x) for x in re.findall(r"silence_end:\s*([\d.]+)", ebu)]
+        margem_ini = ends[0] if (starts and starts[0] <= 0.02 and ends) else 0.0
+        margem_fim = (dur - starts[-1]) if (starts and (len(ends) < len(starts) or (ends and abs(ends[-1] - dur) < 0.05))) else 0.0
+        ppm = round(len(t["fala"].split()) / max(dur, 0.1) * 60)
+        cw = w.with_suffix(".words.json")
+        cache_ok = False
+        if cw.exists():
+            try:
+                dado = json.loads(cw.read_text())
+                w_hash = hashlib.sha256(w.read_bytes()).hexdigest()[:16]
+                cache_ok = (isinstance(dado, dict) and dado.get("wav_sha256") == w_hash) or (
+                    isinstance(dado, list) and cw.stat().st_mtime >= w.stat().st_mtime)
+            except (ValueError, OSError):
+                cache_ok = False
+        metricas.append((t, sr, ch, dur, lufs, peak, margem_ini, margem_fim, ppm, cache_ok))
+
+    if not metricas:
+        return False, "Sem WAVs para auditar.", erros
+
+    lufs_med = sorted(m[4] for m in metricas)[len(metricas) // 2]
+    sr_ref, ch_ref = metricas[0][1], metricas[0][2]
+    linhas.append("| Trecho | Tipo | Dur | PPM | LUFS | ΔMed | Peak | Margem ini/fim | Cache |")
+    linhas.append("|---|---|---:|---:|---:|---:|---:|---|---|")
+    for t, sr, ch, dur, lufs, peak, mi, mf, ppm, cache_ok in metricas:
+        dl = lufs - lufs_med
+        linhas.append(f"| `{t['id']}` | {t['tipo']} | {dur:.2f}s | {ppm} | {lufs:.1f} | {dl:+.1f} | {peak:.1f} | {mi:.2f}s / {mf:.2f}s | {'OK' if cache_ok else 'STALE'} |")
+        if sr != sr_ref or ch != ch_ref:
+            erros.append(f"{t['id']}: formato {sr}Hz/{ch}ch difere de {sr_ref}Hz/{ch_ref}ch")
+        if peak > -1.0:
+            erros.append(f"{t['id']}: pico alto ({peak:.1f} dBTP > -1,0)")
+        if abs(dl) > 2.5:
+            erros.append(f"{t['id']}: desnível de volume {dl:+.1f} LU ({lufs:.1f} vs mediana {lufs_med:.1f} LUFS)")
+        if mi < 0.12:
+            avisos.append(f"{t['id']}: margem inicial curta ({mi:.2f} s < 0,12 s)")
+        if mf < 0.15:
+            erros.append(f"{t['id']}: margem final curta/possível corte ({mf:.2f} s < 0,15 s)")
+        if not cache_ok:
+            erros.append(f"{t['id']}: cache .words.json desatualizado em relação ao WAV (rode `demo voz`)")
+        if cita_aura(t["fala"]):
+            erros.append(f"{t['id']}: fala cita 'Aura' (proibido)")
+        if re.search(r"\blojas?\b", t["fala"], re.I):
+            avisos.append(f"{t['id']}: fala usa 'loja' (preferir 'farmácia')")
+        if m_sig := re.findall(r"\b(?:EAN|ERP|CNPJ|SKU|CPF)s\b", t["fala"]):
+            avisos.append(f"{t['id']}: sigla no plural {sorted(set(m_sig))} — preferir 'códigos EAN'/'arquivos ERP' para TTS limpo")
+        if t["tipo"] == "f08" and (cita_aitrus(t["fala"]) or re.search(r"\botimiza\b", t["fala"], re.I)):
+            avisos.append(f"{t['id']}: trecho F08 cita marca (perde reaproveitamento US$ 0 no Otimiza)")
+        if ppm > 175 or ppm < 105:
+            avisos.append(f"{t['id']}: ritmo extremo ({ppm} ppm)")
+
+    tabela = "\n".join(linhas)
+    if imprimir:
+        print(f"=== auditoria determinística de áudio [{p.marca}] ===")
+        print(tabela)
+        for e in erros:
+            print(f"  [ERRO] {e}")
+        for a in avisos:
+            print(f"  [AVISO] {a}")
+        if not erros and not avisos:
+            print("  ÁUDIOS OK (LUFS uniforme, margens limpas, cache íntegro e marca conforme)")
+    return len(erros) == 0, tabela, erros + [f"AVISO: {a}" for a in avisos]
+
+
+def avaliar(p, rascunho=False, modelo=None):
+    """Gate intermediário de QA: auditoria determinística de áudio (ffmpeg/ffprobe) + diretor
+    multimodal de vídeo e áudio via `agy` (padrão: gemini-4-argon-medium) com prompt rigoroso."""
+    ok_audio, tabela, achados = checar_audios(p, imprimir=True)
+    alvo = p.saida_mp4()
+    if rascunho:
+        alvo = alvo.with_stem(alvo.stem + "-rascunho")
+    if not alvo.exists():
+        raise Falha(f"vídeo ausente para avaliação: {alvo} (rode `demo montar {p.dir}{' --rascunho' if rascunho else ''} --marca {p.marca}`)")
+    mdl = modelo or os.environ.get("DEMO_AVALIADOR", "gemini-4-argon-medium")
+    roteiro_linhas = "\n".join(
+        f"- {t['id']} [{t['tipo']}]: {t['fala']}" for t in p.trechos()
+    )
+    resumo_det = "\n".join(f"- {x}" for x in achados) if achados else "- Nenhum desvio detectado pela auditoria determinística."
+    nota_rasc = (" (ele é um rascunho econômico com foto fixa da apresentadora — NÃO conte a foto fixa como defeito)"
+                 if rascunho else "")
+    prompt = (
+        f"Você é um diretor de qualidade exigente (cético por padrão: NÃO elogie por educação; procure defeitos reais).\n"
+        f"Assista e ouça diretamente o vídeo {alvo} usando a ferramenta read_file{nota_rasc}.\n\n"
+        f"ROTEIRO PREVISTO ({p.marca}):\n{roteiro_linhas}\n\n"
+        f"AUDITORIA DETERMINÍSTICA DOS WAVS (ffmpeg/ffprobe):\n{tabela}\n\n"
+        f"ALERTAS DETERMINÍSTICOS:\n{resumo_det}\n\n"
+        f"Avalie rigorosamente em português do Brasil, citando timestamps exatos (MM:SS):\n"
+        f"1. ÁUDIO, PRONÚNCIA E VOLUME (ouvindo de verdade): pronúncia de 'Aitrus' (tônica 'Ái-trus'?), siglas (EAN/ERP), palavras engolidas, cortes secos ou saltos de volume.\n"
+        f"2. FIDELIDADE AÇÃO NA TELA × O QUE A VOZ PROMETE (implacável): para CADA ação que a voz descreve, confirme se o vídeo REALMENTE mostrou o clique/efeito acontecendo ou se ficou só no hover/estático.\n"
+        f"3. VISUAL, ENQUADRAMENTO, LEGENDAS E MARCA: cortes nas bordas laterais, skeletons/carregamento, sincronia de legendas, vazamento de nomes reais de farmácia ou uso proibido de 'Aura' / 'loja'.\n"
+        f"4. VEREDITO: APROVADO ou AJUSTAR ANTES DO FINAL, com lista curta e priorizada (P0/P1/P2) de correções."
+    )
+    print(f"\n=== diretor multimodal [{mdl}] assistindo {alvo.name} ===", flush=True)
+    t0 = time.monotonic()
+    with tempfile.TemporaryDirectory() as vazio:
+        out = subprocess.run(
+            ["agy", "--model", mdl, "--output-format", "json", "--disable-slash-commands",
+             "--print-timeout", "240s",
+             "--settings", '{"permissions":{"deny":["command(*)","write_file(*)","edit_file(*)","mcp(*)"]}}',
+             "-p", prompt],
+            capture_output=True, text=True, cwd=vazio)
+    resp = None
+    try:
+        ev = json.loads(out.stdout.strip())
+        if ev.get("status") != "SUCCESS":
+            raise Falha(f"avaliador {mdl}: {ev.get('error')}")
+        resp = ev.get("response")
+    except ValueError:
+        for linha in out.stdout.splitlines():
+            try:
+                ev = json.loads(linha)
+            except ValueError:
+                continue
+            if ev.get("event") == "result":
+                r = ev["result"]
+                if r.get("status") != "SUCCESS":
+                    raise Falha(f"avaliador {mdl}: {r.get('error')}")
+                resp = r.get("response")
+    if not resp:
+        raise Falha(f"avaliador {mdl} sem resposta: {out.stderr[-400:]}")
+    dt = time.monotonic() - t0
+    suf = f"{'-rascunho' if rascunho else ''}{'' if p.marca == 'aitrus' else '-' + p.marca}"
+    rel = p.saida_mp4().parent / f"avaliacao{suf}.md"
+    rel.parent.mkdir(exist_ok=True)
+    cab = (f"# Avaliação de QA · {alvo.name}\n\n"
+           f"- Modelo: `{mdl}` ({dt:.0f} s)\n"
+           f"- Auditoria determinística de áudio: **{'OK' if ok_audio else 'COM ERROS'}**\n\n"
+           f"## Métricas determinísticas dos WAVs\n\n{tabela}\n\n{resumo_det}\n\n"
+           f"## Parecer multimodal (vídeo + áudio)\n\n")
+    rel.write_text(cab + resp.strip() + "\n", encoding="utf-8")
+    print(resp.strip())
+    print(f"\nrelatório salvo em {rel} ({dt:.0f} s)")
+    if not ok_audio:
+        sys.exit(1)
+
+
+def conferir(p):
+    ok_audio, _, _ = checar_audios(p, imprimir=True)
+    saida = p.saida_mp4()
+    total = probe(saida)
+    wav = p.tmp / f"final-{p.marca}.wav"
+    ff("-i", saida, "-vn", "-ac", "1", "-ar", "16000", wav)
+    ouvido = " ".join(w[2] for w in transcrever([wav])[wav.stem])
+    roteiro = " ".join(t["fala"] for t in p.trechos())
+    sim = parecido(roteiro, ouvido)
+    rot = json.loads((p.dir / "neon" / "roteiro.json").read_text())
+    selo = resolver_marca(p.cfg.get("selo", p.marca_cfg["selo_padrao"]), p.marca)
+    titulos = [resolver_marca(x, p.marca) for x in ([p.cfg.get("titulo")] if isinstance(p.cfg.get("titulo"), str) else (p.cfg.get("titulo") or []))]
+    aura = cita_aura(roteiro, ouvido, rot.get("titulo", ""), selo, *titulos)
+    vazou_aitrus = (p.marca == "otimiza") and cita_aitrus(roteiro, ouvido, selo, *titulos)
+    ebu = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-i", str(saida), "-af", "ebur128", "-f", "null", "-"],
+                         capture_output=True, text=True).stderr
+    lufs = float(re.findall(r"I:\s+(-?[\d.]+) LUFS", ebu)[-1])
+    # Folha de contato: frame 0 (para flagrar capa suja), cada trecho e encerramento.
+    dur = json.loads(p.duracoes_path().read_text())
+    vinheta_dur = VINHETA if p.marca_cfg["vinheta"] else 0.0
+    marcos = [0.0, 1.4] if p.marca_cfg["vinheta"] else [0.0]
+    t = vinheta_dur
+    for tr in p.trechos():
+        marcos.append(t + dur[tr["id"]] * 0.6)
+        t += dur[tr["id"]]
+    if p.marca_cfg["fecho"]:
+        marcos.append(total - 1.0)
+    quadros = p.tmp / f"quadros-{p.marca}"
+    quadros.mkdir(exist_ok=True)
+    for f in quadros.glob("*.png"):
+        f.unlink()
+    for i, m in enumerate(marcos):
+        ff("-ss", f"{max(0.0, min(total - 0.1, m)):.2f}", "-i", saida, "-frames:v", 1, "-vf", "scale=480:-1", quadros / f"{i:02d}.png")
+    folha = p.folha_jpg()
+    ff("-framerate", 1, "-i", quadros / "%02d.png", "-vf", f"tile=3x{-(-len(marcos) // 3)}:padding=6:color=white", "-frames:v", 1, folha)
+    ajuste_dur = 0.0 if p.marca_cfg["vinheta"] else (VINHETA + FECHO)
+    alvo, tol = p.cfg.get("duracao", 45) - ajuste_dur, p.cfg.get("tolerancia", 5)
+    ok = ok_audio and sim >= 0.9 and -17.5 <= lufs <= -14.5 and abs(total - alvo) <= tol and not aura and not vazou_aitrus
+    if aura:
+        print("REPROVADO: o vídeo cita Aura (fala, legenda, título ou selo)")
+    if vazou_aitrus:
+        print("REPROVADO: versão otimiza citou Aitrus (fala, legenda, título ou selo)")
+    print(f"[{p.marca}] duração {total:.1f} s · fala × roteiro {sim:.1%} · {lufs:.1f} LUFS · folha {folha}")
+    print(f"ouvido: {ouvido}")
+    print("CONFERÊNCIA OK — agora olhe a folha, 2–3 quadros cheios e assista com e sem som" if ok else
+          f"CONFERÊNCIA REPROVADA (alvo: ≥ 90 %, −16 ± 1,5 LUFS, duração {alvo:.0f} ± {tol} s)")
+    if not ok:
+        sys.exit(1)
+
+
+# ---------------------------------------------------------------- referência do Andre
+
+def mmss(t):
+    return f"{int(t // 60)}:{t % 60:04.1f}"
+
+
+def referencia(p, video):
+    """Vídeo de referência (tela + fala do Andre): fala com tempos e folha de quadros nas trocas de tela.
+    Só para entender argumento e caminho; nada dele entra no vídeo final."""
+    from PIL import Image, ImageDraw
+    src = Path(video).expanduser().resolve()
+    if not src.exists():
+        raise Falha(f"vídeo não encontrado: {src}")
+    ref = p.dir / "referencia"
+    (ref / "quadros").mkdir(parents=True, exist_ok=True)
+    orig = ref / ("original" + src.suffix.lower())
+    if not orig.exists() or orig.stat().st_size != src.stat().st_size:
+        shutil.copyfile(src, orig)
+    total = probe(orig)
+    # Fala: frases quebradas em pausa > 0,7 s ou pontuação final.
+    wav = p.tmp / "referencia.wav"
+    ff("-i", orig, "-vn", "-ac", "1", "-ar", "16000", wav)
+    palavras = transcrever([wav])["referencia"]
+    frases, atual = [], []
+    for i, w in enumerate(palavras):
+        atual.append(w)
+        prox = palavras[i + 1] if i + 1 < len(palavras) else None
+        if not prox or prox[0] - w[1] > 0.7 or w[2][-1:] in ".?!":
+            frases.append((atual[0][0], atual[-1][1], " ".join(x[2] for x in atual)))
+            atual = []
+    (ref / "fala.txt").write_text("".join(f"[{mmss(a)}–{mmss(b)}] {t}\n" for a, b, t in frases))
+    # Quadros: trocas de cena (cliques, painéis) + um a cada 6 s sem troca; no máximo 30.
+    info = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-i", str(orig), "-vf",
+                           "select='gt(scene,0.04)',showinfo", "-an", "-f", "null", "-"],
+                          capture_output=True, text=True).stderr
+    marcos = [0.5] + [float(x) + 0.4 for x in re.findall(r"pts_time:([\d.]+)", info)]
+    t = 0.5
+    while t < total - 0.5:
+        if all(abs(m - t) > 3 for m in marcos):
+            marcos.append(t)
+        t += 6
+    sel = []
+    for m in sorted(x for x in marcos if x < total - 0.1):
+        if not sel or m - sel[-1] >= 1.5:
+            sel.append(m)
+    while len(sel) > 30:  # descarta o quadro mais próximo do anterior
+        j = min(range(1, len(sel)), key=lambda k: sel[k] - sel[k - 1])
+        del sel[j]
+    for f in (ref / "quadros").glob("*.png"):
+        f.unlink()
+    imgs = []
+    for m in sel:
+        q = ref / "quadros" / f"{mmss(m).replace(':', 'm')}s.png"
+        ff("-ss", f"{m:.2f}", "-i", orig, "-frames:v", 1, q)
+        im = Image.open(q).convert("RGB")
+        im.thumbnail((640, 640))
+        d = ImageDraw.Draw(im)
+        d.rectangle((0, 0, 92, 34), fill="black")
+        d.text((8, 4), mmss(m), fill="white", font=fonte(22, 600))
+        imgs.append(im)
+    w, h = max(i.width for i in imgs), max(i.height for i in imgs)
+    cols, pad = 3, 6
+    linhas = -(-len(imgs) // cols)
+    folha = Image.new("RGB", (cols * w + (cols + 1) * pad, linhas * h + (linhas + 1) * pad), "white")
+    for k, im in enumerate(imgs):
+        folha.paste(im, (pad + (k % cols) * (w + pad), pad + (k // cols) * (h + pad)))
+    folha.save(ref / "quadros.jpg", quality=88)
+    print(f"referência {mmss(total)} · {len(frases)} frases → {ref / 'fala.txt'}")
+    print(f"{len(sel)} quadros → {ref / 'quadros.jpg'} (cheios em referencia/quadros/)")
+    print("próximo: ler fala + quadros, escrever as críticas e referencia/texto-base.txt (sem nomes reais), "
+          "depois `demo neon`")
+
+
+# ---------------------------------------------------------------- envelopar / vinhetas
+
+def envelopar(entrada, saida=None):
+    """Anexa vinheta noite (2 s) + fecho noite (3 s) + logo sonoro + trilha suave em qualquer MP4 pronto."""
+    src = Path(entrada).resolve()
+    if not src.exists():
+        raise Falha(f"arquivo não encontrado: {src}")
+    out = Path(saida).resolve() if saida else src.with_name(f"{src.stem}-envelopado.mp4")
+    fecho_src = ASSETS / "fecho.mp4" if (ASSETS / "fecho.mp4").exists() else ASSETS / "fecho.png"
+    dur_miolo = round(probe(src) * FPS) / FPS
+    total, fim_miolo = VINHETA + dur_miolo + FECHO, VINHETA + dur_miolo
+    with tempfile.TemporaryDirectory(prefix="demo-env-") as td:
+        td = Path(td)
+        v0, v1, v2 = td / "00-vinheta.mp4", td / "01-miolo.mp4", td / "02-fecho.mp4"
+        clipe(ASSETS / "vinheta-abertura.mp4", VINHETA, v0)
+        clipe(src, dur_miolo, v1)
+        clipe(fecho_src, FECHO, v2)
+        lista = td / "lista.txt"
+        lista.write_text("".join(f"file '{x.as_posix()}'\n" for x in (v0, v1, v2)))
+        ebu = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-i", str(src), "-af", "ebur128", "-f", "null", "-"],
+                             capture_output=True, text=True).stderr
+        m_lufs = re.findall(r"I:\s+(-?[\d.]+) LUFS", ebu)
+        ganho = -15.5 - float(m_lufs[-1]) if m_lufs else 0.0
+        audio = (
+            f"[1:a]aformat=sample_rates=48000:channel_layouts=stereo,adelay={int(VINHETA * 1000)}:all=1,volume={ganho:.1f}dB[voz];"
+            "[2:a]aformat=sample_rates=48000:channel_layouts=stereo,atrim=duration=2,volume=-9dB[m1];"
+            f"[2:a]aformat=sample_rates=48000:channel_layouts=stereo,atrim=duration=2,volume=-9dB,adelay={int(fim_miolo * 1000)}:all=1[m2];"
+            f"[3:a]aformat=sample_rates=48000:channel_layouts=stereo,atrim=duration={total:.3f},volume=-30dB,"
+            f"afade=t=in:d=1.2,afade=t=out:st={total - 1.6:.3f}:d=1.6[trilha];"
+            "[voz][m1][m2][trilha]amix=inputs=4:normalize=0,alimiter=limit=0.86:level=0[a]")
+        part = out.with_suffix(".part.mp4")
+        ff("-f", "concat", "-safe", "0", "-i", lista, "-i", src,
+           "-i", SOM / "logo.wav", "-stream_loop", "-1", "-i", SOM / "trilha.mp3",
+           "-filter_complex", audio, "-map", "0:v:0", "-map", "[a]",
+           "-c:v", "libx264", "-preset", "medium", "-crf", 17, "-c:a", "aac", "-b:a", "192k", "-pix_fmt", "yuv420p",
+           "-movflags", "+faststart", "-threads", 3, "-t", f"{total:.3f}", part)
+        part.replace(out)
+    print(f"envelopado · {total:.2f} s → {out}")
+
+
+def vinhetas():
+    """Regera assets/vinheta-abertura.mp4 (2 s noite) e assets/fecho.mp4 (3 s noite, 2 linhas) do manual de marca."""
+    run(sys.executable, SCRIPTS / "gerar-vinhetas.py")
+
+
+# ---------------------------------------------------------------- novo
+
+def novo(pasta):
+    d = Path(pasta).resolve()
+    if (d / "demo.yaml").exists():
+        raise Falha(f"{d / 'demo.yaml'} já existe")
+    (d / "neon").mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(SKILL / "referencias" / "modelo-demo.yaml", d / "demo.yaml")
+    shutil.copyfile(SKILL / "referencias" / "modelo-brief.txt", d / "neon" / "brief.txt")
+    print(f"criado: {d / 'demo.yaml'} e {d / 'neon/brief.txt'}")
+
+
+def extrair_marca(args):
+    """Separa `--marca <aitrus|otimiza>` (ou `--marca=...`) de qualquer posição nos argumentos."""
+    marca, limpos, i = None, [], 0
+    while i < len(args):
+        a = args[i]
+        if a == "--marca":
+            if i + 1 >= len(args):
+                raise Falha("--marca exige valor (aitrus ou otimiza)")
+            marca = args[i + 1]
+            i += 2
+        elif a.startswith("--marca="):
+            marca = a.split("=", 1)[1]
+            i += 1
+        else:
+            limpos.append(a)
+            i += 1
+    return marca, limpos
+
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+        print(__doc__)
+        sys.exit(0 if len(sys.argv) > 1 else 2)
+    try:
+        marca, args = extrair_marca(sys.argv[1:])
+        if not args:
+            sys.exit(__doc__)
+        cmd = args[0]
+        if cmd == "vinhetas":
+            return vinhetas()
+        if len(args) < 2:
+            sys.exit(__doc__)
+        pasta, *resto = args[1:]
+        if cmd == "novo":
+            return novo(pasta)
+        if cmd == "envelopar":
+            return envelopar(pasta, *resto)
+        if cmd == "compilar":
+            return run(sys.executable, SCRIPTS / "compilar.py", pasta, "--marca", marca or "aitrus", capture=False)
+        p = Projeto(pasta, marca=marca)
+        acoes = {
+            "abrir": lambda: abrir(p),
+            "shot": lambda: shot(p, *resto),
+            "capturar": lambda: capturar(p, resto),
+            "tiras": lambda: tiras(p, resto),
+            "referencia": lambda: referencia(p, *resto),
+            "neon": lambda: neon(p, *resto),
+            "voz": lambda: voz(p),
+            "checar-audio": lambda: sys.exit(0 if checar_audios(p, imprimir=True)[0] else 1),
+            "f08": lambda: f08(p),
+            "montar": lambda: montar(p, rascunho="--rascunho" in resto),
+            "avaliar": lambda: avaliar(
+                p,
+                rascunho="--rascunho" in resto,
+                modelo=next((resto[i + 1] for i, a in enumerate(resto) if a == "--modelo" and i + 1 < len(resto)), None),
+            ),
+            "conferir": lambda: conferir(p),
+            "fechar": lambda: Nav(p)("close", check=False),
+        }
+        if cmd not in acoes:
+            sys.exit(f"comando desconhecido: {cmd}\n{__doc__}")
+        acoes[cmd]()
+    except (Falha, subprocess.CalledProcessError) as e:
+        sys.exit(f"demo: {e}")
+
+
+if __name__ == "__main__":
+    main()

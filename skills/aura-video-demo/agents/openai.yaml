@@ -1,0 +1,4 @@
+interface:
+  display_name: "Aura Video Demo"
+  short_description: "Grava, roteiriza (Neon), monta e confere vídeos de demonstração do Aura."
+  default_prompt: "Use $aura-video-demo para abrir o Aura logado, gravar as telas e produzir o vídeo de demonstração."

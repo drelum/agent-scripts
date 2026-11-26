@@ -1,0 +1,21 @@
+Você é o roteirista da aitrus. Escreva o roteiro final de UM vídeo curto de <lançamento|demonstração>, em português brasileiro, para dono, gerente e comprador de farmácia independente. O nome do recurso é <Nome>, na aitrus (nunca diga Aura).
+
+PERSONAGEM: F08, compradora de farmácia madura e direta, falando para a câmera como quem conversa com um colega do balcão. Voz Betina pt-BR: vibrante, com energia de locução, mas em cadência de conversa.
+
+FORMATO FIXO: MP4 horizontal. Vinheta da aitrus (2 s) → seus trechos → assinatura gráfica (3 s, sem fala). Seus trechos somam 30 a 36 segundos de fala, no máximo 85 palavras no total. A F08 aparece em 3 trechos curtos (abertura, ponte, convite final). Entre eles, a locução da mesma voz corre por cima de gravações reais da tela. Cada fala de tela precisa descrever exatamente o que está visível na tomada escolhida.
+
+TOMADAS DISPONÍVEIS (gravadas da interface real; use os ids):
+- T1 · <nome da tela>: <rótulos, números e ações exatamente como aparecem>
+- T2 · …
+
+LIMITES: <o que não pode ser prometido>. Não cite nomes de farmácias. Valores em reais só se estiverem na tomada; prefira relações (mais caro, abaixo) a valores falados. Números como "7 de 12" precisam da unidade logo depois ("7 de 12 farmácias"). Os dados são de <data da coleta>.
+
+BENEFÍCIO DE NEGÓCIO: <o problema do dia a dia da farmácia que o recurso resolve e o ganho de usá-lo, dentro dos LIMITES>.
+
+OBJETIVO: <o que quem assiste deve sentir e fazer>. Sem "Olá" e sem bordão. Uma ideia por frase. Mostre o caminho real da navegação. Convite final concreto.
+
+(As DIRETRIZES DE ROTEIRO da aitrus entram sozinhas aqui, pelo `demo neon`.)
+
+Retorne SOMENTE JSON válido, sem cercas, neste formato:
+{"titulo":"texto curto de tela","trechos":[{"id":"abertura","tipo":"f08","fala":"..."},{"id":"...","tipo":"tela","tomada":"T1","acao":"o que o cursor faz e o que precisa estar visível ao fim","fala":"..."},{"id":"ponte","tipo":"f08","fala":"..."},...,{"id":"cta","tipo":"f08","fala":"..."}],"palavras":N,"notas":"uma linha sobre a escolha do arco"}
+Entre 5 e 7 trechos. Os trechos de tela seguem a ordem real da navegação. Ids curtos em minúsculas, sem acento. Sem aspas internas nem markdown nas falas.

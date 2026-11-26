@@ -1,0 +1,37 @@
+# Demonstração Aitrus / Otimiza (o vídeo nunca diz Aura) · uma pasta por vídeo. Referência completa: referencias/projeto.md.
+titulo: [Nome da, Funcionalidade]   # cartela sobre a F08 na abertura (1–2 linhas)
+selo: Novidade {{na_marca}}         # resolve para "Novidade na aitrus" ou "Novidade no Otimiza"
+saida: nome-do-video                # saidas/<saida>.mp4 (ou <saida>-otimiza.mp4 com --marca otimiza)
+duracao: 45                         # alvo do MP4 em segundos (com vinheta e fecho na aitrus)
+tolerancia: 5                       # faixa aceita: duracao ± tolerancia
+
+app:
+  ui: https://ui.<slug>.aura.localhost      # `portless list` (em --marca otimiza troca ui. por otimiza.)
+  api: https://api.<slug>.aura.localhost
+  rota: /rota-da-funcionalidade
+  loja: "26526097000164"                     # CNPJ só dígitos; o login por token já seleciona a loja
+  # loja_otimiza: "00000000000000"           # opcional: CNPJ da rede GHS se quiser regravar tela no tema otimiza.
+  pronto: "seletor CSS que só existe com a tela carregada"
+  leituras: []                               # POSTs extra que só leem (conferir no controller)
+  ocultar_widgets: true                      # esconde chat flutuante e atalhos de teste na captura
+
+mascara:
+  pares: []          # [[nome real, nome fictício]] (case-insensitive, preserva caixa)
+
+preparar: []         # passos depois do login, fora do vídeo
+
+tomadas:             # o nome da tomada é o id do trecho de tela no roteiro do Neon
+  exemplo:
+    antes:           # fora do vídeo: deixar a tela no ponto de partida e marcar alvos
+      - marcar botao1 botao "Rótulo do botão"
+    gravar:          # dentro do vídeo: comandos do agent-browser (@id = alvo marcado) e `marcar`
+      - wait 600
+      - hover @botao1
+      - wait 500
+      - click @botao1
+      - wait 2000
+    depois: []       # fora do vídeo, ao fim da tomada
+    corte: [0.3, 5.0]              # ou `cortes: [[0.3, 2.0], [4.5, 8.0]]` para pular skeletons sem editar o MP4
+    camera:                        # tabelas largas 1440×900: manter zoom 1.00 (evita corte lateral)
+      - {t: 0.3, zoom: 1.00, cx: 720, cy: 450}
+      - {t: 5.0, zoom: 1.00, cx: 720, cy: 450}
