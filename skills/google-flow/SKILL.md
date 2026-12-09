@@ -12,6 +12,7 @@ Flow = imagem e vídeo pagos pela assinatura, sem API. O script `scripts/flow.py
 - **Imagem:** Nano Banana 3, 2K, x1. Feed 4:5 (1817×2272), Reels/quadro de vídeo 9:16 (1530×2720). 0 crédito.
 - **Vídeo:** Omni 1.2 Flash, **720p**, 9:16, x1. 3 créditos/s (8 s = 24). Download sempre o original de 720p (padrão do script); nunca 1080p/4K.
 - Veo 3.1 Lite [Lower Priority] (0 crédito, 4/6/8 s) só se o André pedir.
+- **Exceção:** pedido explícito de imagem em "alta definição" ou "alta precisão" (ou o Sunburst pelo nome) → GPT Image 2.6 Sunburst pelo OpenRouter, fora desta skill. Sem pedido explícito, sempre Nano Banana 3 aqui.
 
 ## Regras
 

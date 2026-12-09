@@ -18,7 +18,7 @@ Skill leve para operar a máquina editorial orgânica da **aitrus** (`@aitrus.br
   - **Imagem:** Nano Banana 3, 2K, 0 crédito (limite 300/dia). Vale para tudo: storyboard, quadro-chave de Reel, arte de carrossel, cartoon, Estilo A e base realista. Formatos: `1:1` (arte de carrossel), `4:5` (feed), `9:16` (Reel/quadro-chave).
   - **Vídeo:** Omni 1.2 Flash, **720p**, 9:16, a partir do quadro-chave (`--inicio`), 3 créditos/s (cota de 25 mil/mês). Clipe de até 10 s (acima disso cada segundo custa o dobro); esquete mais longo = clipes encadeados. Antes de cada lote: mostrar ao André segundos e créditos e esperar o OK; passar o valor em `--max-creditos`.
   - **Referências do Estilo A:** subir `assets/ref-estilo-a-*.png` uma vez por projeto (`flow.py enviar … --direitos-ok`, arte nossa) e usar `--ref` com elas; continuidade entre slides/quadros = `--ref` com o quadro anterior.
-  - OpenRouter (Sunburst, Flare, Nano Banana 2.1, Grok Imagine) e a API do Gemini (`produzir_trial_reel_omni.py` sem `--bruto`) ficam só para quando o André pedir. As menções a esses modelos abaixo ficam como histórico.
+  - **Sunburst só com pedido explícito** do André de "alta definição" ou "alta precisão" (vale para arte, quadro de vídeo e carrossel): aí usar `gerar_artes_estilo_a.py --modelo sunburst --qualidade high`. Flare, Nano Banana 2.1, Grok Imagine e a API do Gemini (`produzir_trial_reel_omni.py` sem `--bruto`) só se ele pedir. As menções a esses modelos abaixo ficam como histórico.
 
 ## As 3 Linhas Editoriais e Cadência (`@aitrus.br`)
 
