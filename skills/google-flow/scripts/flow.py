@@ -30,7 +30,8 @@ MODELOS_VIDEO = {"omni": "Omni 1.2 Flash", "veo-lp": "Veo 3.1 - Lite [Lower Prio
 MODELOS_IMAGEM = {"nb3": "🍌 Nano Banana 3", "nb2.1": "🍌 Nano Banana 2.1"}
 
 LIB = r"""
-const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+const sleep=ms=>new Promise(r=>{if(document.visibilityState==='visible')return setTimeout(r,ms);const t0=performance.now(),ch=new MessageChannel();ch.port1.onmessage=()=>{if(performance.now()-t0>=ms){ch.port1.close();r()}else ch.port2.postMessage(0)};ch.port2.postMessage(0)});// aba oculta: o Chrome leva setTimeout a ≥1 s e as esperas estouram; MessageChannel não é segurado (09/12/2026)
+
 const vis=e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0};
 const lines=e=>[e.getAttribute('aria-label')||'',...(e.innerText||'').split('\n')].map(l=>l.replace(/\s+/g,' ').trim()).filter(Boolean);
 const find=(sel,n,exact,root=document)=>[...root.querySelectorAll(sel)].filter(vis).find(e=>lines(e).some(l=>exact?l===n:l.startsWith(n)));
@@ -86,7 +87,10 @@ def acao(nome: str, **arg) -> object:
     ultima = [l for l in out.splitlines() if l.strip()][-1]
     if ultima.startswith("✗"):
         raise SystemExit(f"{nome}: {out[-500:]}")
-    v = json.loads(ultima)
+    try:
+        v = json.loads(ultima)
+    except json.JSONDecodeError:
+        raise SystemExit(f"{nome}: resposta inesperada do navegador: {out[-300:]}")
     return json.loads(v) if isinstance(v, str) else v
 
 
@@ -184,11 +188,12 @@ def enviar(arquivo: Path, direitos_ok: bool) -> str:
     r = acao("direitos", ok=direitos_ok)
     if r == "cancelado":
         raise SystemExit("envio cancelado: confirme o direito de uso com --direitos-ok (só para imagem nossa)")
-    for _ in range(30):
-        if any(q["titulo"] == arquivo.name for q in acao("estado")["quadros"]):
+    for _ in range(180):  # espera o quadro aparecer e terminar de subir (sem "NN%"); com a janela oculta leva ~1 min
+        q = next((q for q in acao("estado")["quadros"] if q["titulo"] == arquivo.name), None)
+        if q and q["pronto"]:
             return arquivo.name
         time.sleep(1)
-    raise SystemExit("o arquivo enviado não apareceu na grade")
+    raise SystemExit("o arquivo enviado não terminou de subir em 180 s")
 
 
 def custo(c: str) -> int:
@@ -256,6 +261,12 @@ def cmd_baixar(a):
 def gerar_e_baixar(a, opcao: str, timeout: int):
     preencher(prompt_de(a))
     antes = len(acao("estado")["quadros"])
+    for k in range(20):  # o painel de configurações aberto desliga o botão; ele também demora um instante a habilitar
+        if "false" in run("eval", "document.querySelector('[aria-label=\"Start generation\"]')?.disabled"):
+            break
+        if k == 0:
+            run("press", "Escape")
+        time.sleep(1)
     run("click", '[aria-label="Start generation"]')
     t0 = time.time()
     prontos = esperar(antes, a.n, timeout)
