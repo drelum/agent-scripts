@@ -46,6 +46,8 @@ Ler `referencias/aprendizados-conversao.md` **antes de propor a grade** de qualq
 
 ## Revisão crítica e ciclo de conversão
 
+- **Neon: uma rodada só de revisão por peça** (decisão do André, 09/12/2026). Aplicar o que fizer sentido, descartar o que contrarie regra do André (ex.: logo no canto superior direito) e entregar; a versão ajustada não volta ao Neon. Daí em diante, quem revisa é o André.
+
 - **Antes de finalizar:** abrir todas as folhas de contato (`Read`) e julgar no papel de um dono de farmácia rolando o feed no celular às 21h (o gancho para o scroll em 2 s? a dor é real? dá para ler sem esforço? alguma expressão/cena contradiz a headline?). Corrigir antes de promover para Sunburst/1080p.
 - **Entrega:** reunir tudo pronto para upload numa pasta `prontas-para-meta/` (`imagens-4x5/`, `videos-9x16/`, `copys-anuncios-meta.md`, `galeria.html`).
 - **Retroalimentação:** após cada rodada paga (Meta Ads + CRM), atualizar `referencias/aprendizados-conversao.md` com o que converteu, o que morreu e os novos testes priorizados. Referência da 1ª bateria completa: `~/Projects/context/output/campanhas-pagas-meta-2026-11/`.
